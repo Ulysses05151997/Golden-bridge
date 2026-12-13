@@ -74,6 +74,7 @@ check "settings.cmd sets the password" "net user Administrator Gw-Test123 >nul"$
     "$(grep '^net user' "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd turns Remote Desktop on" "1" "$(grep -c 'fDenyTSConnections /t REG_DWORD /d 0' "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd is private" "600" "$(stat -c %a "$SHARE/golden-window/settings.cmd")"
+check "settings.cmd closes the first-run wizard" "2" "$(grep -c -e '/v OOBE /f' -e 'taskkill /f /im oobe.exe' "$SHARE/golden-window/settings.cmd")"
 
 GW_RDP_EXTRA='/scale:140 -wallpaper'
 args=$(rdp_args app)

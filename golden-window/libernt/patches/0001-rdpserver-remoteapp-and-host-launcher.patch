@@ -1,5 +1,5 @@
 diff --git a/base/services/rdpserver/CMakeLists.txt b/base/services/rdpserver/CMakeLists.txt
-index 0feb0e3c..e62e01d2 100644
+index 0feb0e3c..e87e9896 100644
 --- a/base/services/rdpserver/CMakeLists.txt
 +++ b/base/services/rdpserver/CMakeLists.txt
 @@ -15,7 +15,7 @@ else()
@@ -28,7 +28,7 @@ index 0feb0e3c..e62e01d2 100644
 +# golden-window: starts programs in the signed-in session for the Linux host, over COM2
 +add_executable(golden-launch golden-launch.c)
 +set_module_type(golden-launch win32gui UNICODE)
-+add_importlibs(golden-launch advapi32 shell32 ole32 user32 msvcrt kernel32)
++add_importlibs(golden-launch advapi32 shell32 ole32 user32 msvcrt kernel32 ntdll)
 +add_cd_file(TARGET golden-launch DESTINATION reactos/system32/rdpserver FOR all)
 diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
 index 17c8ac29..4063943c 100644
@@ -361,18 +361,18 @@ index beea9fcd..9877ddf5 100644
  int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
 diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
 new file mode 100644
-index 00000000..2dec8053
+index 00000000..363de4d0
 --- /dev/null
 +++ b/base/services/rdpserver/golden-launch.c
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,386 @@
 +/*
 + * PROJECT:     golden-window guest launcher
 + * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
 + * PURPOSE:     Start programs in the signed-in session on request of the Linux host
 + *
 + * It runs at sign-in, from the Run key. First it applies the settings the host shares with this
-+ * machine: a FAT disk with golden-window\settings.cmd. Then it serves the host on COM2, one request
-+ * per line, UTF-8, fields split by tabs:
++ * machine: a FAT disk with golden-window\settings.cmd. Then it serves the host on its serial ports,
++ * answering on the port a request came in on, one request per line, UTF-8, fields split by tabs:
 + *
 + *   ping                         -> pong
 + *   run <file> <args> <dir>      -> ok <process id> | err <error>
@@ -390,8 +390,14 @@ index 00000000..2dec8053
 +#include <shlobj.h>
 +#include <stdio.h>
 +#include <wchar.h>
++#include <dpfilter.h>
 +
-+#define LAUNCH_PORT L"\\\\.\\COM2"
++ULONG __cdecl DbgPrintEx(ULONG ComponentId, ULONG Level, PCSTR Format, ...);
++
++/* The ports are those the serial driver lists; the kernel debugger's port is not among them */
++#define LAUNCH_PORTS_KEY L"HARDWARE\\DEVICEMAP\\SERIALCOMM"
++#define LAUNCH_PORTS 8
++#define LAUNCH_RESCAN 5000
 +#define LAUNCH_LINE 4096
 +#define LAUNCH_FIELDS 4
 +#define LAUNCH_SETTINGS L"\\golden-window\\settings.cmd"
@@ -402,6 +408,19 @@ index 00000000..2dec8053
 +#define LAUNCH_APPS_DEPTH 4
 +#define LAUNCH_POLL 50
 +
++typedef struct _LAUNCH_PORT
++{
++    HANDLE Handle;
++    WCHAR Name[16];
++    char Buffer[256];
++    DWORD Filled, Next;
++    char Line[LAUNCH_LINE];
++    int Used;
++} LAUNCH_PORT;
++
++static LAUNCH_PORT Ports[LAUNCH_PORTS];
++static int PortCount;
++/* The port of the request being answered */
 +static HANDLE Port = INVALID_HANDLE_VALUE;
 +
 +static void Trace(const WCHAR *format, ...)
@@ -412,7 +431,7 @@ index 00000000..2dec8053
 +    _vsnwprintf(text, ARRAYSIZE(text) - 1, format, args);
 +    va_end(args);
 +    text[ARRAYSIZE(text) - 1] = 0;
-+    OutputDebugStringW(text);
++    DbgPrintEx(DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL, "%ws", text);
 +}
 +
 +/* Runs golden-window\settings.cmd from the first drive that has it, without a window; FALSE when none has it */
@@ -459,13 +478,17 @@ index 00000000..2dec8053
 +    Trace(L"golden-launch: no host settings found\n");
 +}
 +
-+static BOOL OpenPort(void)
++static HANDLE OpenPort(const WCHAR *name)
 +{
++    WCHAR path[24];
 +    DCB dcb = {sizeof(dcb)};
 +    COMMTIMEOUTS timeouts = {0};
-+    Port = CreateFileW(LAUNCH_PORT, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-+    if (Port == INVALID_HANDLE_VALUE) return FALSE;
-+    if (GetCommState(Port, &dcb))
++    HANDLE port;
++    _snwprintf(path, ARRAYSIZE(path), L"\\\\.\\%ls", name);
++    path[ARRAYSIZE(path) - 1] = 0;
++    port = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++    if (port == INVALID_HANDLE_VALUE) return port;
++    if (GetCommState(port, &dcb))
 +    {
 +        dcb.BaudRate = CBR_115200;
 +        dcb.ByteSize = 8;
@@ -478,12 +501,48 @@ index 00000000..2dec8053
 +        dcb.fRtsControl = RTS_CONTROL_ENABLE;
 +        dcb.fOutX = FALSE;
 +        dcb.fInX = FALSE;
-+        SetCommState(Port, &dcb);
++        SetCommState(port, &dcb);
 +    }
 +    /* A read returns at once with what has arrived: a read left waiting would hold a system worker thread */
 +    timeouts.ReadIntervalTimeout = MAXDWORD;
-+    SetCommTimeouts(Port, &timeouts);
-+    return TRUE;
++    SetCommTimeouts(port, &timeouts);
++    return port;
++}
++
++/* Opens the serial ports that are not open yet; on the first boot they can appear after sign-in */
++static void OpenPorts(void)
++{
++    HKEY key;
++    WCHAR value[64], name[16];
++    DWORD index, valueLength, nameSize, type;
++    HANDLE handle;
++    int i;
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, LAUNCH_PORTS_KEY, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
++    for (index = 0; PortCount < LAUNCH_PORTS; index++)
++    {
++        valueLength = ARRAYSIZE(value);
++        nameSize = sizeof(name) - sizeof(WCHAR);
++        if (RegEnumValueW(key, index, value, &valueLength, NULL, &type, (BYTE *)name, &nameSize) != ERROR_SUCCESS) break;
++        if (type != REG_SZ) continue;
++        name[nameSize / sizeof(WCHAR)] = 0;
++        for (i = 0; i < PortCount && _wcsicmp(Ports[i].Name, name); i++);
++        if (i < PortCount) continue;
++        handle = OpenPort(name);
++        if (handle == INVALID_HANDLE_VALUE) continue;
++        ZeroMemory(&Ports[PortCount], sizeof(Ports[PortCount]));
++        Ports[PortCount].Handle = handle;
++        wcsncpy(Ports[PortCount].Name, name, ARRAYSIZE(Ports[PortCount].Name) - 1);
++        PortCount++;
++        Trace(L"golden-launch: serving the host on %ls\n", name);
++    }
++    RegCloseKey(key);
++}
++
++static void ClosePort(int i)
++{
++    Trace(L"golden-launch: %ls closed\n", Ports[i].Name);
++    CloseHandle(Ports[i].Handle);
++    Ports[i] = Ports[--PortCount];
 +}
 +
 +static void Send(const char *text)
@@ -509,31 +568,28 @@ index 00000000..2dec8053
 +    Send(line);
 +}
 +
-+static int ReadLine(char *line, int capacity)
++/* 1 when the port has a whole line, 0 when it has no more for now, -1 when it failed */
++static int PollLine(LAUNCH_PORT *port)
 +{
-+    static char buffer[256];
-+    static DWORD filled, next;
-+    int used = 0;
 +    char c;
 +    for (;;)
 +    {
-+        if (next == filled)
++        if (port->Next == port->Filled)
 +        {
-+            next = filled = 0;
-+            if (!ReadFile(Port, buffer, sizeof(buffer), &filled, NULL)) return -1;
-+            if (!filled)
-+            {
-+                Sleep(LAUNCH_POLL);
-+                continue;
-+            }
++            port->Next = port->Filled = 0;
++            if (!ReadFile(port->Handle, port->Buffer, sizeof(port->Buffer), &port->Filled, NULL)) return -1;
++            if (!port->Filled) return 0;
 +        }
-+        c = buffer[next++];
++        c = port->Buffer[port->Next++];
 +        if (c == '\r') continue;
-+        if (c == '\n') break;
-+        if (used < capacity - 1) line[used++] = c;
++        if (c == '\n')
++        {
++            port->Line[port->Used] = 0;
++            port->Used = 0;
++            return 1;
++        }
++        if (port->Used < LAUNCH_LINE - 1) port->Line[port->Used++] = c;
 +    }
-+    line[used] = 0;
-+    return used;
 +}
 +
 +static int SplitFields(char *line, WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2])
@@ -646,20 +702,41 @@ index 00000000..2dec8053
 +        Trace(L"golden-launch: cannot power off error=%lu\n", GetLastError());
 +}
 +
++static void Answer(char *line)
++{
++    static WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2];
++    if (!line[0]) return;
++    SplitFields(line, fields);
++    if (!wcscmp(fields[0], L"ping")) Send("pong\n");
++    else if (!wcscmp(fields[0], L"run")) Run(fields);
++    else if (!wcscmp(fields[0], L"apps")) Apps();
++    else if (!wcscmp(fields[0], L"shutdown")) Shutdown();
++    else Send("err\t1\n");
++}
++
 +static void Serve(void)
 +{
-+    static char line[LAUNCH_LINE];
-+    static WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2];
++    ULONGLONG scanned = 0;
++    int i, got, busy;
 +    for (;;)
 +    {
-+        if (ReadLine(line, sizeof(line)) < 0) return;
-+        if (!line[0]) continue;
-+        SplitFields(line, fields);
-+        if (!wcscmp(fields[0], L"ping")) Send("pong\n");
-+        else if (!wcscmp(fields[0], L"run")) Run(fields);
-+        else if (!wcscmp(fields[0], L"apps")) Apps();
-+        else if (!wcscmp(fields[0], L"shutdown")) Shutdown();
-+        else Send("err\t1\n");
++        if (GetTickCount64() - scanned >= LAUNCH_RESCAN)
++        {
++            OpenPorts();
++            scanned = GetTickCount64();
++        }
++        busy = 0;
++        for (i = 0; i < PortCount; i++)
++        {
++            while ((got = PollLine(&Ports[i])) > 0)
++            {
++                busy = 1;
++                Port = Ports[i].Handle;
++                Answer(Ports[i].Line);
++            }
++            if (got < 0) ClosePort(i--);
++        }
++        if (!busy) Sleep(LAUNCH_POLL);
 +    }
 +}
 +
@@ -671,20 +748,8 @@ index 00000000..2dec8053
 +    if (!single || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 +    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 +    ApplySettings();
-+    for (;;)
-+    {
-+        if (!OpenPort())
-+        {
-+            /* On the first boot the port may not be installed yet */
-+            Sleep(5000);
-+            continue;
-+        }
-+        Trace(L"golden-launch: serving the host on COM2\n");
-+        Serve();
-+        CloseHandle(Port);
-+        Port = INVALID_HANDLE_VALUE;
-+        Sleep(1000);
-+    }
++    Serve();
++    return 0;
 +}
 diff --git a/base/services/rdpserver/rail.c b/base/services/rdpserver/rail.c
 new file mode 100644

@@ -14,7 +14,7 @@ Notepad opens as an ordinary window on your Linux desktop. It is running inside 
  Arch Linux (your desktop)                       QEMU/KVM machine, no display
  ┌──────────────────────────────┐                ┌──────────────────────────────────┐
  │ application menu             │                │ LiberNT (GPL, NT 10 compatible)  │
- │   └ golden-window run X ─────┼── COM2 pipe ──▶│   golden-launch: starts X        │
+ │   └ golden-window run X ─────┼─ serial pipe ─▶│   golden-launch: starts X        │
  │                              │                │                                  │
  │ xfreerdp3 /app (RemoteApp) ◀─┼── RDP 3389 ───▶│   rdpserver + RemoteApp (rail.c) │
  │   one Linux window per       │  127.0.0.1     │   lists the session's windows,   │
@@ -25,7 +25,7 @@ Notepad opens as an ordinary window on your Linux desktop. It is running inside 
 - **The machine.** LiberNT boots from a disk image built from source. The image is a fork of ReactOS that targets NT 10. QEMU runs it with KVM, and nothing of it is drawn on your screen.
 - **The windows.** LiberNT ships an RDP server built on FreeRDP. golden-window adds RemoteApp to that server (MS-RDPERP, the protocol behind "RemoteApp"). The server tells the client about every top-level window in the session. `xfreerdp3` then draws each one as a separate Linux window, with its own title and taskbar entry, that you move and close like any other.
 - **Starting programs.** A small program, `golden-launch`, runs in LiberNT after sign-in. The host sends it "run notepad" over a serial port that QEMU connects to a pipe. It starts the program with the shell, so shortcuts and documents work as well as programs.
-- **First boot.** LiberNT has no password and Remote Desktop off. The host shows LiberNT a small folder as a FAT disk. It holds a script that sets a random password, keeps automatic sign-in working, and turns Remote Desktop on. The password never leaves your machine, and the RDP port listens on 127.0.0.1 only.
+- **First boot.** LiberNT has no password and Remote Desktop off. The host shows LiberNT a small folder as a FAT disk. It holds a script that sets a random password, keeps automatic sign-in working, turns Remote Desktop on, and closes LiberNT's first-run wizard, since golden-window has already made the account. The password never leaves your machine, and the RDP port listens on 127.0.0.1 only.
 
 ## Install (Arch)
 
