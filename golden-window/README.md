@@ -64,6 +64,7 @@ Settings live in `~/.config/golden-window/config`: memory, processors, port, net
   - `0003`: a LiberNT kernel fix. Plug and Play never installed the driver of a device made with `SwDeviceCreate`, so the RDP server's remote display never started.
   - `0004`: reconnecting. The service keeps the session's remote display between connections, and a client that connects again gets the desktop back from LiberNT's "disconnected display".
 - `share/golden-window.svg`: the menu icon.
+- `MACBOOK.md`: installing Arch next to macOS on a T2 MacBook (the 2019 16-inch MacBook Pro), ready for golden-window.
 
 ## Limits today
 
