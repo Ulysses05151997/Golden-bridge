@@ -92,6 +92,7 @@ check "settings.cmd turns Remote Desktop on" "1" "$(grep -c 'fDenyTSConnections 
 check "settings.cmd is private" "600" "$(stat -c %a "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd ends with success" "exit /b 0"$'\r' "$(tail -n 1 "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd closes the first-run wizard" "2" "$(grep -c -e '/v OOBE /f' -e 'taskkill /f /im oobe.exe' "$SHARE/golden-window/settings.cmd")"
+check "settings.cmd takes the wizard out of the Start menu" "1" "$(grep -c 'Start Menu\\Programs\\Finish Setup.lnk' "$SHARE/golden-window/settings.cmd")"
 
 # Programs that outlive a command (QEMU, the client) must not keep its lock, or every later command waits
 mkdir -p "$LOG_DIR"

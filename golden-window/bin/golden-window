@@ -228,6 +228,7 @@ write_settings() {
         'rem LiberNT'"'"'s first-run wizard would open on the Linux desktop; golden-window has made the account' \
         'reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OOBE /f >nul 2>&1' \
         'taskkill /f /im oobe.exe >nul 2>&1' \
+        'del "%ProgramData%\Microsoft\Windows\Start Menu\Programs\Finish Setup.lnk" >nul 2>&1' \
         'exit /b 0' \
         >"$SHARE/golden-window/settings.cmd"
 }

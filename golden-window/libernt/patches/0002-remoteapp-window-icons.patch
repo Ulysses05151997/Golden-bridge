@@ -1,8 +1,8 @@
 diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
-index 4063943c..7b6f3759 100644
+index 48ada2a1..bc18b110 100644
 --- a/base/services/rdpserver/agent.c
 +++ b/base/services/rdpserver/agent.c
-@@ -978,6 +978,94 @@ static HWND RailWindow(UINT32 id)
+@@ -979,6 +979,101 @@ static HWND RailWindow(UINT32 id)
      return id && IsWindow(window) ? window : NULL;
  }
  
@@ -89,7 +89,14 @@ index 4063943c..7b6f3759 100644
 +    if (!RemoteDisplayShown || !FollowInputDesktop() || !(window = RailWindow(request->WindowId)))
 +        reply->Result = ERROR_INVALID_WINDOW_HANDLE;
 +    else if (!(icon = WindowIcon(window)))
++    {
++        WCHAR name[64] = L"";
++        DWORD process = 0;
++        GetClassNameW(window, name, ARRAYSIZE(name));
++        GetWindowThreadProcessId(window, &process);
++        Log("Window %p of class %ls (process %lu) has no icon", window, name, process);
 +        reply->Result = ERROR_RESOURCE_TYPE_NOT_FOUND;
++    }
 +    else
 +        reply->Result = DrawWindowIcon(icon, reply->Bits);
 +}
@@ -97,7 +104,7 @@ index 4063943c..7b6f3759 100644
  static void HandleRail(const AGENT_RAIL_REQUEST *request, AGENT_RAIL_REPLY *reply)
  {
      HWND window;
-@@ -1057,6 +1145,13 @@ static BOOL Serve(BYTE *message, DWORD size)
+@@ -1058,6 +1153,13 @@ static BOOL Serve(BYTE *message, DWORD size)
              HandleRail((AGENT_RAIL_REQUEST *)message, &rail);
              return Send(&rail, sizeof(rail));
          }
@@ -111,7 +118,7 @@ index 4063943c..7b6f3759 100644
          default:
              return FALSE;
      }
-@@ -1111,6 +1206,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+@@ -1112,6 +1214,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
          AGENT_INPUT_REQUEST Input;
          AGENT_WINDOWS_REQUEST Windows;
          AGENT_RAIL_REQUEST Rail;

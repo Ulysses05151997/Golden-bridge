@@ -31,7 +31,7 @@ index 0feb0e3c..e87e9896 100644
 +add_importlibs(golden-launch advapi32 shell32 ole32 user32 msvcrt kernel32 ntdll)
 +add_cd_file(TARGET golden-launch DESTINATION reactos/system32/rdpserver FOR all)
 diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
-index 17c8ac29..4063943c 100644
+index 17c8ac29..48ada2a1 100644
 --- a/base/services/rdpserver/agent.c
 +++ b/base/services/rdpserver/agent.c
 @@ -18,6 +18,8 @@
@@ -52,7 +52,15 @@ index 17c8ac29..4063943c 100644
  
  static BOOL Transfer(BOOL write, void *buffer, DWORD size, DWORD *done)
  {
-@@ -835,6 +839,186 @@ static void HandleInput(const AGENT_INPUT_REQUEST *request)
+@@ -468,6 +472,7 @@ static UINT32 ShowRemoteDisplay(AGENT_ATTACH_REQUEST *request, ULONG *consoleSta
+         error = ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE;
+     }
+     else if (WaitForSingleObject(RemoteDisplayReady, 15000) == WAIT_OBJECT_0 &&
++             WaitForRemoteDisplay(0, 0) &&
+              SetRemoteDisplayMode(request->ClientWidth, request->ClientHeight) &&
+              WaitForRemoteDisplay(request->ClientWidth, request->ClientHeight))
+     {
+@@ -835,6 +840,186 @@ static void HandleInput(const AGENT_INPUT_REQUEST *request)
      else if (request->Kind == AGENT_MOUSE) DesktopMouse(&Input, Width, Height, request->Flags, request->X, request->Y);
  }
  
@@ -239,7 +247,7 @@ index 17c8ac29..4063943c 100644
  static BOOL Serve(BYTE *message, DWORD size)
  {
      AGENT_FRAME_REPLY reply;
-@@ -860,6 +1044,19 @@ static BOOL Serve(BYTE *message, DWORD size)
+@@ -860,6 +1045,19 @@ static BOOL Serve(BYTE *message, DWORD size)
              if (size != sizeof(AGENT_CAPTURE_REQUEST)) return FALSE;
              reply.Code = AGENT_FRAME;
              return Capture((AGENT_CAPTURE_REQUEST *)message, &reply) && Send(&reply, sizeof(reply));
@@ -259,7 +267,7 @@ index 17c8ac29..4063943c 100644
          default:
              return FALSE;
      }
-@@ -907,7 +1104,14 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+@@ -907,7 +1105,14 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
      WCHAR name[128];
      DWORD session = 0, client = 0, read;
      HANDLE service;
@@ -275,7 +283,7 @@ index 17c8ac29..4063943c 100644
      BYTE *message = (BYTE *)&request;
      const DWORD capacity = sizeof(request);
      Log = log;
-@@ -920,6 +1124,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+@@ -920,6 +1125,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
      }
      RemoteDisplayReady = CreateEventW(NULL, TRUE, FALSE, NULL);
      ProcessIdToSessionId(GetCurrentProcessId(), &session);
@@ -361,10 +369,10 @@ index beea9fcd..9877ddf5 100644
  int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
 diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
 new file mode 100644
-index 00000000..edcabbc1
+index 00000000..a47d28ee
 --- /dev/null
 +++ b/base/services/rdpserver/golden-launch.c
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,395 @@
 +/*
 + * PROJECT:     golden-window guest launcher
 + * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
@@ -702,6 +710,11 @@ index 00000000..edcabbc1
 +        CloseHandle(token);
 +    }
 +    Send("ok\n");
++    /* Once a client has been connected this session no longer has the console, and ExitWindowsEx */
++    /* from it does not power the machine off; the system shutdown that shutdown /s asks for does */
++    if (InitiateSystemShutdownExW(NULL, NULL, 0, FALSE, FALSE, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
++        return;
++    Trace(L"golden-launch: cannot shut the system down error=%lu\n", GetLastError());
 +    if (!ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
 +        Trace(L"golden-launch: cannot power off error=%lu\n", GetLastError());
 +}
@@ -1304,7 +1317,7 @@ index 00000000..a2726f4e
 +int RailPoll(RDP_RAIL *rail);
 +void RailClose(RDP_RAIL *rail);
 diff --git a/base/services/rdpserver/rdpserver.c b/base/services/rdpserver/rdpserver.c
-index 08d129b7..974f79a4 100644
+index 08d129b7..8f16bb09 100644
 --- a/base/services/rdpserver/rdpserver.c
 +++ b/base/services/rdpserver/rdpserver.c
 @@ -39,6 +39,7 @@
@@ -1323,7 +1336,15 @@ index 08d129b7..974f79a4 100644
  
  typedef ULONG (__cdecl *DEBUG_PRINT)(const char *, ...);
  static DEBUG_PRINT DebugPrint;
-@@ -117,6 +119,8 @@ typedef struct DESKTOP_CONTEXT
+@@ -59,6 +61,7 @@ static WCHAR TransferRoot[MAX_PATH];
+ static SERVICE_STATUS_HANDLE ServiceHandle;
+ static SERVICE_STATUS ServiceState;
+ static HANDLE ServiceStopEvent, SessionStopEvent;
++static volatile LONG SystemShutdown;
+ static char ServiceConfig[MAX_PATH];
+ static DWORD FrameInterval;
+ static BOOL ControllerMode;
+@@ -117,6 +120,8 @@ typedef struct DESKTOP_CONTEXT
      UINT32 MoveCount;
      UINT32 DispChannelId;
      volatile LONG RequestedSize;
@@ -1332,7 +1353,26 @@ index 08d129b7..974f79a4 100644
  } DESKTOP_CONTEXT;
  
  static void Log(const char *fmt, ...)
-@@ -1073,6 +1077,29 @@ static BOOL Disconnected(DESKTOP_CONTEXT *ctx, const char *reason)
+@@ -776,9 +781,17 @@ static UINT32 ApplyMoves(DESKTOP_CONTEXT *ctx)
+     return applied;
+ }
+ 
++/* FreeRDP's X11 client paints its RemoteApp windows from bitmap updates only: graphics pipeline output */
++/* reaches a RemoteApp window only through a surface mapped to that window, so a RemoteApp session gets bitmaps */
++static BOOL UsesGraphicsPipeline(DESKTOP_CONTEXT *ctx)
++{
++    return freerdp_settings_get_bool(ctx->rdp.settings, FreeRDP_SupportGraphicsPipeline) &&
++           !freerdp_settings_get_bool(ctx->rdp.settings, FreeRDP_RemoteApplicationMode);
++}
++
+ static BOOL BitmapsHeld(DESKTOP_CONTEXT *ctx)
+ {
+-    if (!freerdp_settings_get_bool(ctx->rdp.settings, FreeRDP_SupportGraphicsPipeline)) return FALSE;
++    if (!UsesGraphicsPipeline(ctx)) return FALSE;
+     if (ctx->GfxTried) return GfxNegotiating(ctx->Gfx);
+     return WTSVirtualChannelManagerIsChannelJoined(ctx->Vcm, DRDYNVC_SVC_CHANNEL_NAME) &&
+            WTSVirtualChannelManagerGetDrdynvcState(ctx->Vcm) != DRDYNVC_STATE_FAILED;
+@@ -1073,6 +1086,29 @@ static BOOL Disconnected(DESKTOP_CONTEXT *ctx, const char *reason)
      return TRUE;
  }
  
@@ -1362,7 +1402,7 @@ index 08d129b7..974f79a4 100644
  static DWORD WINAPI ClientThread(void *arg)
  {
      freerdp_peer *peer = arg;
-@@ -1107,6 +1134,12 @@ static DWORD WINAPI ClientThread(void *arg)
+@@ -1107,6 +1143,15 @@ static DWORD WINAPI ClientThread(void *arg)
          !freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, TRUE) ||
          !freerdp_settings_set_bool(settings, FreeRDP_SuppressOutput, TRUE) ||
          !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32)) goto cleanup;
@@ -1371,11 +1411,23 @@ index 08d129b7..974f79a4 100644
 +        (!freerdp_settings_set_uint32(settings, FreeRDP_RemoteApplicationSupportLevel,
 +                                      RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED) ||
 +         !freerdp_settings_set_uint32(settings, FreeRDP_RemoteApplicationSupportMask,
-+                                      RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED))) goto cleanup;
++                                      RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED) ||
++         /* wndSupportLevel is one value, not flags: FreeRDP's default 3 makes its client drop */
++         /* every window order, so send TS_WINDOW_LEVEL_SUPPORTED_EX (2) as Windows does */
++         !freerdp_settings_set_uint32(settings, FreeRDP_RemoteWndSupportLevel, 2))) goto cleanup;
      peer->Capabilities = Capabilities;
      if (!ControllerMode) peer->Logon = Logon;
      peer->PostConnect = PostConnect; peer->Activate = Activate;
-@@ -1151,11 +1184,21 @@ static DWORD WINAPI ClientThread(void *arg)
+@@ -1138,7 +1183,7 @@ static DWORD WINAPI ClientThread(void *arg)
+         if (!peer->CheckFileDescriptor(peer)) break;
+         if (!WTSVirtualChannelManagerCheckFileDescriptorEx(ctx->Vcm, peer->activated)) break;
+         if (ctx->Gfx && !GfxHandleMessages(ctx->Gfx)) break;
+-        if (ctx->Authorized && !ctx->GfxTried && freerdp_settings_get_bool(ctx->rdp.settings, FreeRDP_SupportGraphicsPipeline) &&
++        if (ctx->Authorized && !ctx->GfxTried && UsesGraphicsPipeline(ctx) &&
+             WTSVirtualChannelManagerGetDrdynvcState(ctx->Vcm) == DRDYNVC_STATE_READY) OpenGraphicsPipeline(ctx);
+         if (!ControllerMode && ctx->Authorized && !ctx->Disp &&
+             WTSVirtualChannelManagerGetDrdynvcState(ctx->Vcm) == DRDYNVC_STATE_READY) OpenDisplayControl(ctx);
+@@ -1151,11 +1196,21 @@ static DWORD WINAPI ClientThread(void *arg)
              if (!CaptureAgent(ctx, capture && !ctx->Suppressed)) break;
          }
          if (ctx->Asking && ctx->Agent && !AnswerBusySession(ctx)) break;
@@ -1397,6 +1449,25 @@ index 08d129b7..974f79a4 100644
      peer->Disconnect(peer);
  cleanup:
      freerdp_peer_context_free(peer);
+@@ -1405,6 +1460,7 @@ static DWORD WINAPI ServiceControl(DWORD control, DWORD type, void *data, void *
+ {
+     (void)type; (void)data; (void)context;
+     if (control != SERVICE_CONTROL_STOP && control != SERVICE_CONTROL_SHUTDOWN) return NO_ERROR;
++    if (control == SERVICE_CONTROL_SHUTDOWN) InterlockedExchange(&SystemShutdown, TRUE);
+     ReportService(SERVICE_STOP_PENDING, NO_ERROR);
+     SetEvent(ServiceStopEvent);
+     return NO_ERROR;
+@@ -1610,7 +1666,9 @@ static DWORD RunBroker(HKEY key, HANDLE changed)
+     BrokerClose();
+     SetEvent(StopEvent);
+     while (InterlockedCompareExchange(&ClientCount, 0, 0)) Sleep(50);
+-    BrokerStop();
++    /* The sessions end with the machine; ending one here, while the display it was shown on */
++    /* is still there, stops LiberNT's shutdown for good */
++    if (!InterlockedCompareExchange(&SystemShutdown, 0, 0)) BrokerStop();
+     return NO_ERROR;
+ }
+ 
 diff --git a/base/services/rdpserver/rdpserver_reg.inf b/base/services/rdpserver/rdpserver_reg.inf
 index f296568b..cd41d58c 100644
 --- a/base/services/rdpserver/rdpserver_reg.inf

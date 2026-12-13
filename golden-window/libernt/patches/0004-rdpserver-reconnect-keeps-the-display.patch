@@ -1,0 +1,198 @@
+diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
+index bc18b110..f2e8d359 100644
+--- a/base/services/rdpserver/agent.c
++++ b/base/services/rdpserver/agent.c
+@@ -187,6 +187,30 @@ static BOOL FindRemoteDisplay(WCHAR *name)
+     }
+ }
+ 
++static void LogDisplays(void)
++{
++    DISPLAY_DEVICEW device;
++    DWORD index;
++    for (index = 0;; ++index)
++    {
++        device.cb = sizeof(device);
++        if (!EnumDisplayDevicesW(NULL, index, &device, 0)) break;
++        Log("Display %lu: %ls \"%ls\" flags 0x%08lx", index, device.DeviceName, device.DeviceID, device.StateFlags);
++    }
++    if (!index) Log("No display is listed: error %lu", GetLastError());
++}
++
++/* A session whose client left draws to the disconnected display, the only display it then lists, with no */
++/* device ID; winlogon moves the desktop back onto the remote display when the next client connects */
++static BOOL DesktopOnDisconnectedDisplay(void)
++{
++    DISPLAY_DEVICEW device;
++    device.cb = sizeof(device);
++    if (!EnumDisplayDevicesW(NULL, 0, &device, 0) || device.DeviceID[0]) return FALSE;
++    device.cb = sizeof(device);
++    return !EnumDisplayDevicesW(NULL, 1, &device, 0);
++}
++
+ static BOOL RemoteDisplayListsMode(int width, int height)
+ {
+     WCHAR name[ARRAYSIZE(((DISPLAY_DEVICEW *)0)->DeviceName)];
+@@ -472,9 +496,11 @@ static UINT32 ShowRemoteDisplay(AGENT_ATTACH_REQUEST *request, ULONG *consoleSta
+         error = ERRINFO_CLOSE_STACK_ON_DRIVER_FAILURE;
+     }
+     else if (WaitForSingleObject(RemoteDisplayReady, 15000) == WAIT_OBJECT_0 &&
+-             WaitForRemoteDisplay(0, 0) &&
+-             SetRemoteDisplayMode(request->ClientWidth, request->ClientHeight) &&
+-             WaitForRemoteDisplay(request->ClientWidth, request->ClientHeight))
++             ((AdoptedDisplay && DesktopOnDisconnectedDisplay() &&
++               SetRemoteDisplayMode(request->ClientWidth, request->ClientHeight)) ||
++              (WaitForRemoteDisplay(0, 0) &&
++               SetRemoteDisplayMode(request->ClientWidth, request->ClientHeight) &&
++               WaitForRemoteDisplay(request->ClientWidth, request->ClientHeight))))
+     {
+         RemoteDisplayShown = (request->Flags & AGENT_ATTACH_BUSY) ? AskSessionBusy(request, consoleStatus) :
+                                                                     ConnectRemoteConsole(request, consoleStatus);
+@@ -489,6 +515,7 @@ static UINT32 ShowRemoteDisplay(AGENT_ATTACH_REQUEST *request, ULONG *consoleSta
+     else
+     {
+         Log("The remote display adapter did not start");
++        LogDisplays();
+         error = ERRINFO_CLOSE_STACK_ON_DRIVER_NOT_READY;
+     }
+     if (error) CloseRemoteDisplay();
+diff --git a/base/services/rdpserver/broker.c b/base/services/rdpserver/broker.c
+index da10414f..30e1310c 100644
+--- a/base/services/rdpserver/broker.c
++++ b/base/services/rdpserver/broker.c
+@@ -158,6 +158,53 @@ static BOOL DisplayStarted(const WCHAR *instance)
+            CM_Get_DevNode_Status(&status, &problem, node, 0) == CR_SUCCESS && (status & DN_STARTED);
+ }
+ 
++/* The service keeps each display it makes until the session is gone: win32k cannot take a display */
++/* away, so a display removed when a client leaves and made again for the next one is never shown */
++static BOOL MakeDisplay(AGENT *agent, const WCHAR *instance, const WCHAR *purpose)
++{
++    static const WCHAR hardwareIds[] = L"RdpVdd_RemoteDisplay\0";
++    SW_DEVICE_CREATE_INFO info = {sizeof(info)};
++    DISPLAY_CREATION *creation;
++    DWORD wait;
++    BOOL created;
++    info.pszInstanceId = instance;
++    info.pszzHardwareIds = hardwareIds;
++    info.pszzCompatibleIds = hardwareIds;
++    info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesSilentInstall |
++                           SWDeviceCapabilitiesDriverRequired;
++    info.pszDeviceDescription = L"LiberNT Remote Display Adapter";
++    creation = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*creation));
++    if (!creation || !(creation->Ready = CreateEventW(NULL, TRUE, FALSE, NULL)))
++    {
++        if (creation) HeapFree(GetProcessHeap(), 0, creation);
++        Log("Cannot create the display of %ls: out of memory", purpose);
++        return FALSE;
++    }
++    creation->References = 2;
++    creation->Result = E_FAIL;
++    if (FAILED(SwDeviceCreate(L"RemoteDisplayEnum", L"HTREE\\ROOT\\0", &info, 0, NULL, DisplayCreated, creation,
++                              &agent->Display)))
++    {
++        agent->Display = NULL;
++        ReleaseCreation(creation);
++        ReleaseCreation(creation);
++        Log("Cannot create the display of %ls", purpose);
++        return FALSE;
++    }
++    created = WaitForSingleObject(creation->Ready, 15000) == WAIT_OBJECT_0 && SUCCEEDED(creation->Result);
++    if (created) lstrcpynW(agent->DisplayInstance, creation->Instance, ARRAYSIZE(agent->DisplayInstance));
++    else Log("Cannot create the display of %ls: 0x%08lx", purpose, creation->Result);
++    ReleaseCreation(creation);
++    if (!created) return FALSE;
++    for (wait = 0; wait < 150 && !DisplayStarted(agent->DisplayInstance); ++wait) Sleep(100);
++    if (!DisplayStarted(agent->DisplayInstance))
++    {
++        Log("The display of %ls did not start", purpose);
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ /* A new session's win32k needs its display before csrss initializes, so the adapter is made first */
+ static BOOL WaitForWinlogon(AGENT *agent)
+ {
+@@ -175,17 +222,13 @@ static BOOL WaitForWinlogon(AGENT *agent)
+ 
+ static AGENT *StartNewSession(const BYTE *sid, const WCHAR *user, BOOL question)
+ {
+-    static const WCHAR hardwareIds[] = L"RdpVdd_RemoteDisplay\0";
+-    SW_DEVICE_CREATE_INFO info = {sizeof(info)};
+     WCHAR name[64];
+     HANDLE port = NULL, csrss = NULL, initial = NULL;
+     AGENT *agent;
+     AGENT **slot = NULL;
+-    DISPLAY_CREATION *creation;
+     NTSTATUS status;
+     ULONG session = 0;
+-    DWORD i, wait;
+-    BOOL created;
++    DWORD i;
+     EnterCriticalSection(&TableLock);
+     for (i = 0; i < MAX_AGENTS && !slot; ++i)
+         if (!Agents[i]) slot = &Agents[i];
+@@ -204,41 +247,7 @@ static AGENT *StartNewSession(const BYTE *sid, const WCHAR *user, BOOL question)
+     }
+     _snwprintf(name, ARRAYSIZE(name), BROKER_DISPLAY_PREFIX L"%ld", InterlockedIncrement(&NextDisplay));
+     name[ARRAYSIZE(name) - 1] = 0;
+-    info.pszInstanceId = name;
+-    info.pszzHardwareIds = hardwareIds;
+-    info.pszzCompatibleIds = hardwareIds;
+-    info.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesSilentInstall |
+-                           SWDeviceCapabilitiesDriverRequired;
+-    info.pszDeviceDescription = L"LiberNT Remote Display Adapter";
+-    creation = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*creation));
+-    if (!creation || !(creation->Ready = CreateEventW(NULL, TRUE, FALSE, NULL)))
+-    {
+-        if (creation) HeapFree(GetProcessHeap(), 0, creation);
+-        Log("Cannot create the display of a new session: out of memory");
+-        goto failed;
+-    }
+-    creation->References = 2;
+-    creation->Result = E_FAIL;
+-    if (FAILED(SwDeviceCreate(L"RemoteDisplayEnum", L"HTREE\\ROOT\\0", &info, 0, NULL, DisplayCreated, creation,
+-                              &agent->Display)))
+-    {
+-        agent->Display = NULL;
+-        ReleaseCreation(creation);
+-        ReleaseCreation(creation);
+-        Log("Cannot create the display of a new session");
+-        goto failed;
+-    }
+-    created = WaitForSingleObject(creation->Ready, 15000) == WAIT_OBJECT_0 && SUCCEEDED(creation->Result);
+-    if (created) lstrcpynW(agent->DisplayInstance, creation->Instance, ARRAYSIZE(agent->DisplayInstance));
+-    else Log("Cannot create the display of a new session: 0x%08lx", creation->Result);
+-    ReleaseCreation(creation);
+-    if (!created) goto failed;
+-    for (wait = 0; wait < 150 && !DisplayStarted(agent->DisplayInstance); ++wait) Sleep(100);
+-    if (!DisplayStarted(agent->DisplayInstance))
+-    {
+-        Log("The display of a new session did not start");
+-        goto failed;
+-    }
++    if (!MakeDisplay(agent, name, L"a new session")) goto failed;
+     status = SmConnectToSm(NULL, NULL, 0, &port);
+     if (NT_SUCCESS(status)) status = SmStartCsr(port, &session, NULL, &csrss, &initial);
+     if (port) NtClose(port);
+@@ -328,6 +337,19 @@ static BOOL RunAgent(AGENT *agent)
+     DWORD tries, server = 0, mode = PIPE_READMODE_MESSAGE;
+     if (agent->Pipe && !agent->Broken && ProcessAlive(agent->Process)) return TRUE;
+     StopAgentProcess(agent);
++    if (agent->Console && !agent->DisplayInstance[0])
++    {
++        /* Named as the agent names it, so the console session still owns it; if this fails, the agent makes its own */
++        WCHAR instance[64];
++        _snwprintf(instance, ARRAYSIZE(instance), L"RdpVdd_RemoteDisplay&SessionId_%04lu", agent->Session);
++        instance[ARRAYSIZE(instance) - 1] = 0;
++        if (!MakeDisplay(agent, instance, L"the console session"))
++        {
++            if (agent->Display) SwDeviceClose(agent->Display);
++            agent->Display = NULL;
++            agent->DisplayInstance[0] = 0;
++        }
++    }
+     if (!NewPipeKey(agent)) return FALSE;
+     agent->Process = StartAgent(agent->Session, agent->PipeKey, agent->DisplayInstance[0] ? agent->DisplayInstance : NULL);
+     if (!agent->Process) return FALSE;

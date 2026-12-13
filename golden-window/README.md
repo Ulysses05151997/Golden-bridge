@@ -49,7 +49,7 @@ Optional: `ln -s "$PWD/bin/golden-window" ~/.local/bin/`.
 | `menu` | Adds the programs every LiberNT has to the application menu, under **Windows programs**. |
 | `sync` | Adds every program in LiberNT's Start menu to the application menu, including ones you installed. |
 | `desktop` | Shows the whole LiberNT desktop in one window. Use it to install software. |
-| `start` / `stop` / `status` | The machine. `stop` shuts LiberNT down cleanly. |
+| `start` / `stop` / `status` | The machine. `stop` shuts LiberNT down and powers it off, in seconds. Save your work first: see Limits. |
 | `log` | Follows LiberNT's debug output. |
 | `reset` | Discards everything installed in LiberNT and goes back to the freshly built image. |
 
@@ -58,11 +58,11 @@ Settings live in `~/.config/golden-window/config`: memory, processors, port, net
 ## What is in this folder
 
 - `bin/golden-window`: the host tool (bash).
-- `libernt/patches/`: the changes golden-window makes to LiberNT, applied by `build`:
-  - `base/services/rdpserver/rail.c`: RemoteApp in the RDP server, covering window list, create/update/delete orders, activation, minimize/maximize/close, moves, the system menu, and starting programs.
-  - `agent.c`: the session agent lists the session's windows and acts on them.
-  - `golden-launch.c`: the in-guest launcher and host settings.
-  - The FreeRDP RemoteApp server channel added to LiberNT's FreeRDP build.
+- `libernt/patches/`: the changes golden-window makes to LiberNT, applied in order by `build`:
+  - `0001`: RemoteApp in the RDP server (`base/services/rdpserver/rail.c`): window list, create/update/delete orders, activation, minimize/maximize/close, moves, the system menu, and starting programs. The session agent (`agent.c`) lists the session's windows and acts on them. `golden-launch.c` is the in-guest launcher. The FreeRDP RemoteApp server channel is added to LiberNT's FreeRDP build.
+  - `0002`: each window's own icon, sent to the client, so the Linux taskbar shows it.
+  - `0003`: a LiberNT kernel fix. Plug and Play never installed the driver of a device made with `SwDeviceCreate`, so the RDP server's remote display never started.
+  - `0004`: reconnecting. The service keeps the session's remote display between connections, and a client that connects again gets the desktop back from LiberNT's "disconnected display".
 - `share/golden-window.svg`: the menu icon.
 
 ## Limits today
@@ -70,8 +70,9 @@ Settings live in `~/.config/golden-window/config`: memory, processors, port, net
 - LiberNT is not Windows. A program runs here only if it runs on LiberNT. Its compatibility is ReactOS's plus LiberNT's NT 10 work.
 - Each window is cut out of LiberNT's desktop image. A window covered by another LiberNT window shows what covers it. Windows open side by side look right.
 - One RDP connection at a time. `desktop` closes the app windows' connection; the programs keep running.
-- No window icons yet. Every window uses the golden-window icon.
+- RemoteApp windows are sent as plain RDP bitmaps, not through the RDP graphics pipeline: FreeRDP's X11 client draws RemoteApp windows only from bitmaps.
 - Linux files are not shared with LiberNT yet.
+- `stop` does not wait for programs with unsaved work. Tested with Notepad holding unsaved text: LiberNT powered off in 9 seconds. Save in each program before `stop`.
 
 ## Licences and the LiberNT name
 
