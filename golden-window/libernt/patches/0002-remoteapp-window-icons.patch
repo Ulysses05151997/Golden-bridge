@@ -1,0 +1,217 @@
+diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
+index 48ada2a1..bc18b110 100644
+--- a/base/services/rdpserver/agent.c
++++ b/base/services/rdpserver/agent.c
+@@ -979,6 +979,101 @@ static HWND RailWindow(UINT32 id)
+     return id && IsWindow(window) ? window : NULL;
+ }
+ 
++/* The icon the window shows in its title bar and on the taskbar, or its owner's */
++static HICON WindowIcon(HWND window)
++{
++    static const WPARAM kinds[] = {ICON_BIG, ICON_SMALL2};
++    DWORD_PTR icon;
++    HWND owner;
++    int i, depth;
++    for (depth = 0; window && depth < 2; depth++)
++    {
++        for (i = 0; i < (int)ARRAYSIZE(kinds); i++)
++        {
++            icon = 0;
++            if (SendMessageTimeoutW(window, WM_GETICON, kinds[i], 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &icon) && icon)
++                return (HICON)icon;
++        }
++        if ((icon = GetClassLongPtrW(window, GCLP_HICON))) return (HICON)icon;
++        if ((icon = GetClassLongPtrW(window, GCLP_HICONSM))) return (HICON)icon;
++        owner = GetWindow(window, GW_OWNER);
++        window = owner;
++    }
++    return NULL;
++}
++
++/* Draws the icon on a cleared 32-bit bitmap. An icon with alpha leaves it premultiplied, which is undone;
++ * an icon without alpha gets it from its mask, drawn on white: what stays black is the icon */
++static UINT32 DrawWindowIcon(HICON icon, BYTE *bits)
++{
++    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER)}};
++    const int size = AGENT_ICON_SIZE, count = AGENT_ICON_SIZE * AGENT_ICON_SIZE;
++    BYTE *pixels = NULL, *mask = NULL, *p;
++    HBITMAP bitmap = NULL, maskBitmap = NULL, old;
++    HDC dc;
++    UINT32 result = ERROR_SUCCESS;
++    BOOL alpha = FALSE;
++    int i, c;
++    info.bmiHeader.biWidth = size;
++    info.bmiHeader.biHeight = size;
++    info.bmiHeader.biPlanes = 1;
++    info.bmiHeader.biBitCount = 32;
++    info.bmiHeader.biCompression = BI_RGB;
++    dc = CreateCompatibleDC(NULL);
++    if (!dc) return GetLastError();
++    bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
++    maskBitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&mask, NULL, 0);
++    if (!bitmap || !maskBitmap)
++    {
++        result = ERROR_NOT_ENOUGH_MEMORY;
++        goto Done;
++    }
++    ZeroMemory(pixels, count * 4);
++    FillMemory(mask, count * 4, 0xFF);
++    old = SelectObject(dc, bitmap);
++    if (!DrawIconEx(dc, 0, 0, icon, size, size, 0, NULL, DI_NORMAL)) result = GetLastError();
++    SelectObject(dc, maskBitmap);
++    if (result == ERROR_SUCCESS && !DrawIconEx(dc, 0, 0, icon, size, size, 0, NULL, DI_MASK)) result = GetLastError();
++    SelectObject(dc, old);
++    GdiFlush();
++    if (result != ERROR_SUCCESS) goto Done;
++    for (i = 0; i < count && !alpha; i++) alpha = pixels[i * 4 + 3] != 0;
++    for (i = 0; i < count; i++)
++    {
++        p = pixels + i * 4;
++        if (!alpha) p[3] = (mask[i * 4] | mask[i * 4 + 1] | mask[i * 4 + 2]) ? 0 : 0xFF;
++        else if (p[3] && p[3] != 0xFF)
++            for (c = 0; c < 3; c++) p[c] = (BYTE)min(0xFF, p[c] * 0xFF / p[3]);
++        if (!p[3]) p[0] = p[1] = p[2] = 0;
++    }
++    memcpy(bits, pixels, count * 4);
++Done:
++    if (bitmap) DeleteObject(bitmap);
++    if (maskBitmap) DeleteObject(maskBitmap);
++    DeleteDC(dc);
++    return result;
++}
++
++static void HandleIcon(const AGENT_ICON_REQUEST *request, AGENT_ICON_REPLY *reply)
++{
++    HWND window;
++    HICON icon;
++    reply->Code = AGENT_ICON;
++    if (!RemoteDisplayShown || !FollowInputDesktop() || !(window = RailWindow(request->WindowId)))
++        reply->Result = ERROR_INVALID_WINDOW_HANDLE;
++    else if (!(icon = WindowIcon(window)))
++    {
++        WCHAR name[64] = L"";
++        DWORD process = 0;
++        GetClassNameW(window, name, ARRAYSIZE(name));
++        GetWindowThreadProcessId(window, &process);
++        Log("Window %p of class %ls (process %lu) has no icon", window, name, process);
++        reply->Result = ERROR_RESOURCE_TYPE_NOT_FOUND;
++    }
++    else
++        reply->Result = DrawWindowIcon(icon, reply->Bits);
++}
++
+ static void HandleRail(const AGENT_RAIL_REQUEST *request, AGENT_RAIL_REPLY *reply)
+ {
+     HWND window;
+@@ -1058,6 +1153,13 @@ static BOOL Serve(BYTE *message, DWORD size)
+             HandleRail((AGENT_RAIL_REQUEST *)message, &rail);
+             return Send(&rail, sizeof(rail));
+         }
++        case AGENT_ICON:
++        {
++            static AGENT_ICON_REPLY icon;
++            if (size != sizeof(AGENT_ICON_REQUEST)) return FALSE;
++            HandleIcon((AGENT_ICON_REQUEST *)message, &icon);
++            return Send(&icon, icon.Result == ERROR_SUCCESS ? sizeof(icon) : FIELD_OFFSET(AGENT_ICON_REPLY, Bits));
++        }
+         default:
+             return FALSE;
+     }
+@@ -1112,6 +1214,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+         AGENT_INPUT_REQUEST Input;
+         AGENT_WINDOWS_REQUEST Windows;
+         AGENT_RAIL_REQUEST Rail;
++        AGENT_ICON_REQUEST Icon;
+     } request;
+     BYTE *message = (BYTE *)&request;
+     const DWORD capacity = sizeof(request);
+diff --git a/base/services/rdpserver/agent.h b/base/services/rdpserver/agent.h
+index 9877ddf5..e884a5e8 100644
+--- a/base/services/rdpserver/agent.h
++++ b/base/services/rdpserver/agent.h
+@@ -23,6 +23,7 @@
+ /* RemoteApp: the service asks for the session's top-level windows and drives them */
+ #define AGENT_WINDOWS 7
+ #define AGENT_RAIL    8
++#define AGENT_ICON    9
+ 
+ #define AGENT_RAIL_EXEC      1
+ #define AGENT_RAIL_ACTIVATE  2
+@@ -33,6 +34,8 @@
+ #define AGENT_MAX_WINDOWS 96
+ #define AGENT_TITLE_CHARS 128
+ #define AGENT_EXEC_CHARS  260
++/* A window's icon goes to the client as 32 by 32 pixels, 32 bits, rows bottom up, alpha not premultiplied */
++#define AGENT_ICON_SIZE   32
+ 
+ #define AGENT_KEYBOARD 1
+ #define AGENT_UNICODE  2
+@@ -150,6 +153,19 @@ typedef struct AGENT_RAIL_REPLY
+     UINT32 RawResult;
+ } AGENT_RAIL_REPLY;
+ 
++typedef struct AGENT_ICON_REQUEST
++{
++    ULONG Code;
++    UINT32 WindowId;
++} AGENT_ICON_REQUEST;
++
++typedef struct AGENT_ICON_REPLY
++{
++    ULONG Code;
++    UINT32 Result;
++    BYTE Bits[AGENT_ICON_SIZE * AGENT_ICON_SIZE * 4];
++} AGENT_ICON_REPLY;
++
+ typedef void (*AGENT_LOG)(const char *fmt, ...);
+ 
+ int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
+diff --git a/base/services/rdpserver/rail.c b/base/services/rdpserver/rail.c
+index 421dd6ef..05bc5e34 100644
+--- a/base/services/rdpserver/rail.c
++++ b/base/services/rdpserver/rail.c
+@@ -340,6 +340,35 @@ static BOOL SendWindow(RDP_RAIL *rail, const AGENT_WINDOW *window, UINT32 fields
+     return created ? update->WindowCreate(rail->Rdp, &info, &state) : update->WindowUpdate(rail->Rdp, &info, &state);
+ }
+ 
++/* Sends the window's icon as the client's big icon, not cached; a window without one keeps the client's own */
++static BOOL SendIcon(RDP_RAIL *rail, UINT32 id)
++{
++    AGENT_ICON_REQUEST request = {AGENT_ICON, id};
++    static AGENT_ICON_REPLY reply;
++    WINDOW_ORDER_INFO info = {0};
++    WINDOW_ICON_ORDER order = {0};
++    ICON_INFO icon = {0};
++    DWORD read = 0;
++    if (!CallAgent(rail, &request, sizeof(request), &reply, sizeof(reply), &read)) return FALSE;
++    if (read < FIELD_OFFSET(AGENT_ICON_REPLY, Bits) || reply.Code != AGENT_ICON) return FALSE;
++    if (reply.Result != ERROR_SUCCESS || read != sizeof(reply))
++    {
++        rail->Log("RemoteApp: no icon for window 0x%08lx (error %lu)", (unsigned long)id, (unsigned long)reply.Result);
++        return TRUE;
++    }
++    info.windowId = id;
++    info.fieldFlags = WINDOW_ORDER_TYPE_WINDOW | WINDOW_ORDER_ICON | WINDOW_ORDER_FIELD_ICON_BIG;
++    icon.cacheEntry = 0xFFFF;
++    icon.cacheId = 0xFF;
++    icon.bpp = 32;
++    icon.width = AGENT_ICON_SIZE;
++    icon.height = AGENT_ICON_SIZE;
++    icon.cbBitsColor = sizeof(reply.Bits);
++    icon.bitsColor = reply.Bits;
++    order.iconInfo = &icon;
++    return rail->Rdp->update->window->WindowIcon(rail->Rdp, &info, &order);
++}
++
+ static BOOL DeleteWindowOrder(RDP_RAIL *rail, UINT32 id)
+ {
+     WINDOW_ORDER_INFO info = {0};
+@@ -399,6 +428,7 @@ static BOOL SyncWindows(RDP_RAIL *rail)
+         if (!fields) continue;
+         if (!painting) painting = ok = update->BeginPaint(rail->Rdp);
+         if (ok) ok = SendWindow(rail, now, fields, before == NULL);
++        if (ok && !before) ok = SendIcon(rail, now->Id);
+     }
+     for (i = 0; ok && i < shown->Count; i++)
+     {
