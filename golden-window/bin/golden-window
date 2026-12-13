@@ -1,0 +1,578 @@
+#!/usr/bin/env bash
+# golden-window: Windows programs on Linux, each in its own window, run by LiberNT
+# (an open-source NT system) in a QEMU/KVM machine. No copy of Windows, no licence.
+#
+#   golden-window setup         install what it needs (Arch: pacman)
+#   golden-window build         build the LiberNT disk image from source, with the golden-window patches
+#   golden-window init          make this machine's disk and its password
+#   golden-window run PROGRAM [ARGS...]   start a Windows program; its windows open on this desktop
+#   golden-window menu          put Windows programs in the application menu
+#   golden-window sync          add every program of LiberNT's Start menu to the application menu
+#   golden-window desktop       the whole LiberNT desktop in one window
+#   golden-window start | stop | status | log | reset
+#
+# See ../README.md.
+
+set -euo pipefail
+shopt -s nullglob
+
+GW_VERSION=0.1.0
+GW_SELF=$(readlink -f "${BASH_SOURCE[0]}")
+GW_HOME=$(cd "$(dirname "$GW_SELF")/.." && pwd)
+
+# The LiberNT source golden-window was built and tested against, and the toolchain bootstrap
+# that LiberNT's own CI runs, pinned to the copy that was read before it was trusted.
+LIBERNT_REPO=https://github.com/LiberNT/LiberNT.git
+LIBERNT_COMMIT=b8d3a5fc1727c97b5717c199d40bf74537bfe273
+ROSBE_URL=https://raw.githubusercontent.com/LiberNT/libernt-build-toolchain/2bdf34fa70f68c3bff70820c01c7f8e052770ecc/rosbe-unix-bootstrap.sh
+ROSBE_SHA256=43034aaf82e59750ed795e92e7b17206385a415ab4c241a6518304fd94b2abc7
+
+CONFIG_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/golden-window
+DATA_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/golden-window
+APPS_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+RUN_DIR=${XDG_RUNTIME_DIR:-$DATA_DIR/run}/golden-window
+[ -n "${XDG_RUNTIME_DIR:-}" ] || RUN_DIR=$DATA_DIR/run
+LOG_DIR=$DATA_DIR/logs
+CONFIG=$CONFIG_DIR/config
+
+# Settings; $CONFIG overrides them.
+GW_MEMORY=4096
+GW_CPUS=$(n=$(nproc 2>/dev/null || echo 2); echo $(( n > 4 ? 4 : n )))
+GW_PORT=33890
+GW_USER=Administrator
+GW_PASSWORD=
+GW_NIC=e1000
+GW_DISK_MB=20480
+GW_FIRMWARE=auto
+GW_BOOT_TIMEOUT=900
+GW_RDP_EXTRA=
+GW_ROSBE=$HOME/.local/opt/rosbe
+# shellcheck disable=SC1090
+[ -f "$CONFIG" ] && . "$CONFIG"
+
+SRC_DIR=$DATA_DIR/src
+BUILD_DIR=$SRC_DIR/output-Clang-amd64-debug
+BASE_DISK=$DATA_DIR/base.qcow2
+DISK=$DATA_DIR/disk.qcow2
+VARS=$DATA_DIR/ovmf-vars.fd
+SHARE=$DATA_DIR/share
+QEMU_PID=$RUN_DIR/qemu.pid
+CLIENT_PID=$RUN_DIR/client.pid
+LAUNCH=$RUN_DIR/launch
+MONITOR=$RUN_DIR/monitor
+SERIAL_LOG=$LOG_DIR/serial.log
+
+say() { printf 'golden-window: %s\n' "$*" >&2; }
+die() { say "$*"; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------------------------
+# Host checks
+
+qemu_bin() {
+    have qemu-system-x86_64 || die "qemu-system-x86_64 is missing: run 'golden-window setup'"
+    echo qemu-system-x86_64
+}
+
+kvm_usable() { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }
+
+# Prints "CODE VARS" of a 4M OVMF build, or nothing
+ovmf_files() {
+    local pair code vars
+    for pair in \
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd /usr/share/edk2/x64/OVMF_VARS.4m.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_VARS_4M.fd" \
+        "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd /usr/share/edk2-ovmf/x64/OVMF_VARS.fd" \
+        "/usr/share/OVMF/OVMF_CODE.fd /usr/share/OVMF/OVMF_VARS.fd"; do
+        read -r code vars <<<"$pair"
+        if [ -f "$code" ] && [ -f "$vars" ]; then echo "$code $vars"; return; fi
+    done
+}
+
+# The X11 FreeRDP 3 client: the one with RemoteApp windows
+rdp_client() {
+    local c
+    for c in xfreerdp3 xfreerdp; do
+        if have "$c" && "$c" /version 2>/dev/null | grep -q 'version 3\.'; then echo "$c"; return; fi
+    done
+    die "the FreeRDP 3 X11 client (xfreerdp3) is missing: run 'golden-window setup'"
+}
+
+alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+vm_running() { alive "$QEMU_PID"; }
+client_running() { alive "$CLIENT_PID"; }
+
+# ---------------------------------------------------------------------------------------------
+# setup
+
+cmd_setup() {
+    if have pacman; then
+        say "installing packages with pacman (sudo)"
+        sudo pacman -S --needed qemu-desktop edk2-ovmf freerdp \
+            git curl cmake ninja flex bison ccache wget xz tar python python-mako python-yaml \
+            python-packaging glslang msitools
+    else
+        say "not Arch: install QEMU (x86_64 system emulator), OVMF, FreeRDP 3 (xfreerdp3), git, curl,"
+        say "cmake, ninja, flex, bison, ccache, python3 with mako, yaml and packaging, glslang and msitools"
+    fi
+    if [ ! -e /dev/kvm ]; then
+        say "no /dev/kvm: turn on virtualization (VT-x) in the firmware; LiberNT will run, very slowly, without it"
+    elif ! kvm_usable; then
+        say "you cannot open /dev/kvm: run 'sudo usermod -aG kvm $USER' and sign in again"
+    fi
+    rdp_client >/dev/null && say "setup done; next: golden-window build"
+}
+
+# ---------------------------------------------------------------------------------------------
+# build
+
+cmd_build() {
+    local log=$LOG_DIR/build.log patch rosbe
+    mkdir -p "$DATA_DIR" "$LOG_DIR"
+    have git || die "git is missing: run 'golden-window setup'"
+    if [ ! -d "$SRC_DIR/.git" ]; then
+        say "fetching LiberNT ${LIBERNT_COMMIT:0:12}"
+        git init -q "$SRC_DIR"
+        git -C "$SRC_DIR" remote add origin "$LIBERNT_REPO"
+    fi
+    if [ "$(git -C "$SRC_DIR" rev-parse -q --verify HEAD 2>/dev/null)" != "$LIBERNT_COMMIT" ] ||
+       [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no)" ]; then
+        git -C "$SRC_DIR" fetch -q --depth 1 origin "$LIBERNT_COMMIT"
+        git -C "$SRC_DIR" checkout -q -f --detach "$LIBERNT_COMMIT"
+        git -C "$SRC_DIR" clean -q -fd -e output-* -e submodules
+        for patch in "$GW_HOME"/libernt/patches/*.patch; do
+            say "applying $(basename "$patch")"
+            git -C "$SRC_DIR" apply --whitespace=nowarn "$patch"
+        done
+    fi
+    if [ ! -f "$GW_ROSBE/rosbe-env.sh" ]; then
+        say "installing the LiberNT build toolchain (RosBE) in $GW_ROSBE"
+        rosbe=$DATA_DIR/rosbe-unix-bootstrap.sh
+        curl -fsSL "$ROSBE_URL" -o "$rosbe"
+        echo "$ROSBE_SHA256  $rosbe" | sha256sum -c --quiet - || die "the toolchain script is not the one golden-window pins"
+        sh "$rosbe" 2>&1 | tee -a "$log"
+    fi
+    say "building LiberNT; this takes a while (log: $log)"
+    (
+        cd "$SRC_DIR"
+        # shellcheck disable=SC1091
+        . "$GW_ROSBE/rosbe-env.sh"
+        export CCACHE_DIR=${CCACHE_DIR:-$DATA_DIR/ccache}
+        if [ ! -f "$BUILD_DIR/build.ninja" ]; then
+            ./configure.sh --clang -a amd64 -DENABLE_RDPSERVER=ON -DRDPSERVER_FROM_SOURCE=ON \
+                -DREACTOS_TARGET_NT=0xA00 -DENABLE_CCACHE=1 -DPREINSTALL_IMAGE_SIZE_MB="$GW_DISK_MB"
+        fi
+        ninja -C "$BUILD_DIR" submodules
+        ninja -C "$BUILD_DIR" liberntimg
+    ) >>"$log" 2>&1 || die "the build failed; see $log"
+    [ -f "$BUILD_DIR/LiberNT.img" ] || die "the build made no LiberNT.img; see $log"
+    say "converting the image"
+    qemu-img convert -O qcow2 "$BUILD_DIR/LiberNT.img" "$BASE_DISK.new"
+    mv -f "$BASE_DISK.new" "$BASE_DISK"
+    say "built $BASE_DISK; next: golden-window init"
+}
+
+# ---------------------------------------------------------------------------------------------
+# init
+
+new_password() {
+    local p
+    p=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 20)
+    # Letters, digits and one sign: whatever a password policy asks, nothing cmd.exe reads as syntax
+    echo "Gw-${p}"
+}
+
+save_config() {
+    mkdir -p "$CONFIG_DIR"
+    umask 077
+    {
+        echo "# golden-window settings"
+        echo "GW_MEMORY=$GW_MEMORY"
+        echo "GW_CPUS=$GW_CPUS"
+        echo "GW_PORT=$GW_PORT"
+        echo "GW_USER=$GW_USER"
+        echo "GW_PASSWORD=$GW_PASSWORD"
+        echo "GW_NIC=$GW_NIC"
+        echo "GW_DISK_MB=$GW_DISK_MB"
+        echo "GW_FIRMWARE=$GW_FIRMWARE"
+        echo "GW_BOOT_TIMEOUT=$GW_BOOT_TIMEOUT"
+        printf 'GW_RDP_EXTRA=%q\n' "$GW_RDP_EXTRA"
+    } >"$CONFIG"
+    chmod 600 "$CONFIG"
+}
+
+# The script the guest runs at sign-in: the password, its automatic sign-in, Remote Desktop on
+write_settings() {
+    mkdir -p "$SHARE/golden-window"
+    chmod 700 "$DATA_DIR" "$SHARE"
+    umask 077
+    printf '%s\r\n' \
+        '@echo off' \
+        'rem Written by golden-window on the Linux host; run at each sign-in by golden-launch.' \
+        "net user $GW_USER $GW_PASSWORD >nul" \
+        "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v DefaultUserName /t REG_SZ /d $GW_USER /f >nul" \
+        "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v DefaultPassword /t REG_SZ /d $GW_PASSWORD /f >nul" \
+        'reg add "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server" /v fDenyTSConnections /t REG_DWORD /d 0 /f >nul' \
+        >"$SHARE/golden-window/settings.cmd"
+}
+
+cmd_init() {
+    local code vars
+    [ -f "$BASE_DISK" ] || die "no LiberNT image: run 'golden-window build'"
+    vm_running && die "the machine is running: 'golden-window stop' first"
+    mkdir -p "$DATA_DIR" "$LOG_DIR"
+    [ -n "$GW_PASSWORD" ] || GW_PASSWORD=$(new_password)
+    save_config
+    write_settings
+    if [ ! -f "$DISK" ]; then
+        qemu-img create -q -f qcow2 -F qcow2 -b "$BASE_DISK" "$DISK"
+        # A new disk makes a new server certificate: forget the one FreeRDP trusted on first use
+        rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/freerdp/server/127.0.0.1_$GW_PORT.pem"
+        say "made $DISK on top of the built image"
+    fi
+    if read -r code vars <<<"$(ovmf_files)" && [ -n "${vars:-}" ] && [ ! -f "$VARS" ]; then
+        cp "$vars" "$VARS"
+    fi
+    say "ready; try: golden-window run notepad"
+}
+
+# ---------------------------------------------------------------------------------------------
+# The machine
+
+# QEMU reads a comma in an option value as the end of the value unless it is doubled
+qarg() { printf '%s' "${1//,/,,}"; }
+
+cmd_start() {
+    local qemu accel cpu code vars firmware=() args
+    vm_running && return 0
+    [ -f "$DISK" ] || die "no disk: run 'golden-window init'"
+    qemu=$(qemu_bin)
+    mkdir -p "$RUN_DIR" "$LOG_DIR"
+    chmod 700 "$RUN_DIR"
+    write_settings
+    rm -f "$LAUNCH.in" "$LAUNCH.out" "$MONITOR.in" "$MONITOR.out" "$CLIENT_PID"
+    mkfifo -m 600 "$LAUNCH.in" "$LAUNCH.out" "$MONITOR.in" "$MONITOR.out"
+    if kvm_usable; then accel=kvm cpu=host
+    else
+        say "no usable /dev/kvm: emulating the processor, which is very slow"
+        accel=tcg cpu=max
+    fi
+    read -r code vars <<<"$(ovmf_files)" || true
+    case "$GW_FIRMWARE" in
+        bios) ;;
+        uefi|auto)
+            if [ -n "${code:-}" ]; then
+                [ -f "$VARS" ] || cp "$vars" "$VARS"
+                firmware=(-drive "if=pflash,format=raw,readonly=on,file=$(qarg "$code")"
+                          -drive "if=pflash,format=raw,file=$(qarg "$VARS")")
+            elif [ "$GW_FIRMWARE" = uefi ]; then
+                die "no OVMF firmware found: install edk2-ovmf"
+            fi ;;
+        *) die "GW_FIRMWARE must be auto, uefi or bios" ;;
+    esac
+    [ -f "$SERIAL_LOG" ] && mv -f "$SERIAL_LOG" "$SERIAL_LOG.old"
+    # shellcheck disable=SC2054
+    args=(-name golden-window -machine q35 -accel "$accel" -cpu "$cpu" -smp "$GW_CPUS" -m "$GW_MEMORY"
+          "${firmware[@]}"
+          -vga std -usb -device usb-tablet
+          -drive "if=none,id=system,format=qcow2,file=$(qarg "$DISK")" -device ide-hd,drive=system,bootindex=0
+          -drive "if=none,id=share,format=raw,readonly=on,file=fat:$(qarg "$SHARE")" -device ide-hd,drive=share
+          -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$GW_PORT-:3389" -device "$GW_NIC,netdev=net0"
+          -serial "file:$(qarg "$SERIAL_LOG")"
+          -chardev "pipe,id=launch,path=$(qarg "$LAUNCH")" -serial chardev:launch
+          -chardev "pipe,id=monitor,path=$(qarg "$MONITOR")" -mon chardev=monitor,mode=readline
+          -display none -daemonize -pidfile "$QEMU_PID")
+    say "starting LiberNT ($accel, ${GW_MEMORY} MB, $GW_CPUS processors)"
+    "$qemu" "${args[@]}" 2>>"$LOG_DIR/qemu.log" || die "QEMU did not start; see $LOG_DIR/qemu.log"
+}
+
+# Sends one request to golden-launch in the guest and prints its answer up to the line that ends it.
+# $1: the request, its fields split by tabs; $2: seconds to wait; $3: regex of the last line.
+launch_call() {
+    local request=$1 wait=$2 last=$3 out line deadline
+    exec {out}<>"$LAUNCH.out"
+    while IFS= read -r -t 0.05 -u "$out" line; do :; done
+    printf '%s\n' "$request" >"$LAUNCH.in"
+    deadline=$((SECONDS + wait))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if IFS= read -r -t 1 -u "$out" line; then
+            line=${line%$'\r'}
+            [ "$line" = pong ] && [ "$request" != ping ] && continue
+            printf '%s\n' "$line"
+            [[ $line =~ $last ]] && { exec {out}<&-; return 0; }
+        fi
+    done
+    exec {out}<&-
+    return 1
+}
+
+# Waits until LiberNT has signed in and golden-launch answers
+wait_ready() {
+    local deadline=$((SECONDS + GW_BOOT_TIMEOUT)) shown=
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        vm_running || die "the machine stopped; see $SERIAL_LOG and $LOG_DIR/qemu.log"
+        if launch_call ping 5 '^pong$' >/dev/null; then return 0; fi
+        if [ -z "$shown" ]; then say "waiting for LiberNT to start"; shown=1; fi
+    done
+    die "LiberNT did not answer in ${GW_BOOT_TIMEOUT}s; see $SERIAL_LOG"
+}
+
+with_lock() {
+    local lock
+    mkdir -p "$RUN_DIR"
+    exec {lock}>"$RUN_DIR/lock"
+    flock "$lock"
+    "$@"
+    exec {lock}>&-
+}
+
+ensure_ready() {
+    [ -n "$GW_PASSWORD" ] || die "not set up: run 'golden-window init'"
+    cmd_start
+    wait_ready
+}
+
+cmd_stop() {
+    local deadline
+    vm_running || { say "not running"; return 0; }
+    client_running && kill "$(cat "$CLIENT_PID")" 2>/dev/null || true
+    if launch_call shutdown 10 '^ok' >/dev/null; then say "shutting LiberNT down"
+    else printf 'system_powerdown\n' >"$MONITOR.in"; say "asking LiberNT to power off"
+    fi
+    deadline=$((SECONDS + 120))
+    while vm_running && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+    if vm_running; then
+        say "LiberNT did not power off; stopping the machine"
+        printf 'quit\n' >"$MONITOR.in"
+        sleep 3
+        vm_running && kill "$(cat "$QEMU_PID")"
+    fi
+    rm -f "$QEMU_PID"
+}
+
+cmd_status() {
+    if vm_running; then
+        echo "machine: running (pid $(cat "$QEMU_PID")), Remote Desktop on 127.0.0.1:$GW_PORT"
+        if launch_call ping 3 '^pong$' >/dev/null; then echo "LiberNT: signed in and answering"
+        else echo "LiberNT: starting"; fi
+    else
+        echo "machine: stopped"
+    fi
+    client_running && echo "windows: connected (pid $(cat "$CLIENT_PID"))" || echo "windows: not connected"
+    echo "disk: $DISK"
+}
+
+cmd_log() { tail -n "${1:-60}" -f "$SERIAL_LOG"; }
+
+cmd_reset() {
+    vm_running && die "the machine is running: 'golden-window stop' first"
+    read -r -p "Throw away everything installed in LiberNT and start from the built image? [y/N] " answer
+    [ "$answer" = y ] || [ "$answer" = Y ] || return 0
+    rm -f "$DISK" "$VARS"
+    cmd_init
+}
+
+# ---------------------------------------------------------------------------------------------
+# Windows on this desktop
+
+# FreeRDP reads its whole command line from one variable, so the password is never in ps
+rdp_args() {
+    local mode=$1 extra
+    printf '%s\n' "/v:127.0.0.1:$GW_PORT" "/u:$GW_USER" "/p:$GW_PASSWORD" /cert:tofu /log-level:WARN \
+        +clipboard
+    if [ "$mode" = app ]; then
+        printf '%s\n' '/app:program:||golden-window,name:golden-window' /wm-class:golden-window
+    else
+        printf '%s\n' /dynamic-resolution /size:1280x800 /title:LiberNT
+    fi
+    if [ -n "$GW_RDP_EXTRA" ]; then
+        read -r -a extra <<<"$GW_RDP_EXTRA"
+        printf '%s\n' "${extra[@]}"
+    fi
+}
+
+ensure_windows() {
+    local client
+    client_running && return 0
+    client=$(rdp_client)
+    GW_RDP_ARGS=$(rdp_args app) setsid "$client" /args-from:env:GW_RDP_ARGS \
+        >>"$LOG_DIR/client.log" 2>&1 </dev/null &
+    echo $! >"$CLIENT_PID"
+}
+
+run_locked() {
+    local reply
+    ensure_ready
+    reply=$(launch_call "$1" 60 '^(ok|err)') || die "LiberNT did not answer"
+    case "$reply" in
+        ok*) ;;
+        err*) die "LiberNT could not start it (error ${reply##*$'\t'})" ;;
+    esac
+    ensure_windows
+}
+
+cmd_run() {
+    local program=${1:-} arguments
+    [ -n "$program" ] || die "usage: golden-window run PROGRAM [ARGUMENTS...]"
+    shift
+    arguments="$*"
+    with_lock run_locked "run"$'\t'"$program"$'\t'"$arguments"$'\t'
+}
+
+# A program from the Start menu, by the name 'sync' gave it
+cmd_open() {
+    local id=${1:-} target
+    [ -f "$DATA_DIR/apps/$id" ] || die "no such program: $id (run 'golden-window sync')"
+    target=$(cat "$DATA_DIR/apps/$id")
+    shift
+    cmd_run "$target" "$@"
+}
+
+cmd_desktop() {
+    local client
+    ensure_ready
+    # One connection at a time: the desktop takes over from the app windows
+    client_running && kill "$(cat "$CLIENT_PID")" 2>/dev/null || true
+    rm -f "$CLIENT_PID"
+    sleep 1
+    client=$(rdp_client)
+    GW_RDP_ARGS=$(rdp_args desktop) exec "$client" /args-from:env:GW_RDP_ARGS
+}
+
+# ---------------------------------------------------------------------------------------------
+# The application menu
+
+ICON_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps
+MENU_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/menus/applications-merged/golden-window.menu
+DIRECTORY_FILE=${XDG_DATA_HOME:-$HOME/.local/share}/desktop-directories/golden-window.directory
+
+# Programs every LiberNT has
+BUILTIN_APPS=(
+    "notepad|Notepad|notepad.exe|TextEditor;"
+    "wordpad|WordPad|wordpad.exe|WordProcessor;Office;"
+    "mspaint|Paint|mspaint.exe|Graphics;2DGraphics;"
+    "calc|Calculator|calc.exe|Calculator;"
+    "cmd|Command Prompt|cmd.exe|TerminalEmulator;"
+    "explorer|File Explorer|explorer.exe|FileManager;"
+    "regedit|Registry Editor|regedit.exe|Settings;"
+    "taskmgr|Task Manager|taskmgr.exe|Monitor;"
+    "control|Control Panel|control.exe|Settings;"
+    "rapps|Applications Manager|rapps.exe|PackageManager;"
+)
+
+desktop_entry() {
+    local id=$1 name=$2 exec=$3 categories=$4
+    mkdir -p "$APPS_DIR"
+    cat >"$APPS_DIR/golden-window-$id.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=Windows program, run by LiberNT
+Exec=$exec
+Icon=golden-window
+Terminal=false
+Categories=X-GoldenWindow;$categories
+StartupWMClass=golden-window
+EOF
+}
+
+menu_support() {
+    mkdir -p "$ICON_DIR" "$(dirname "$MENU_FILE")" "$(dirname "$DIRECTORY_FILE")"
+    cp "$GW_HOME/share/golden-window.svg" "$ICON_DIR/golden-window.svg"
+    cat >"$DIRECTORY_FILE" <<'EOF'
+[Desktop Entry]
+Type=Directory
+Name=Windows programs
+Comment=Run by LiberNT
+Icon=golden-window
+EOF
+    cat >"$MENU_FILE" <<'EOF'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>Windows programs</Name>
+    <Directory>golden-window.directory</Directory>
+    <Include><Category>X-GoldenWindow</Category></Include>
+  </Menu>
+</Menu>
+EOF
+}
+
+refresh_menu() {
+    have update-desktop-database && update-desktop-database -q "$APPS_DIR" 2>/dev/null || true
+    have gtk-update-icon-cache && gtk-update-icon-cache -q -t "${ICON_DIR%/scalable/apps}" 2>/dev/null || true
+}
+
+cmd_menu() {
+    local entry id name program categories
+    menu_support
+    for entry in "${BUILTIN_APPS[@]}"; do
+        IFS='|' read -r id name program categories <<<"$entry"
+        desktop_entry "$id" "$name" "\"$GW_SELF\" run $program" "$categories"
+    done
+    desktop_entry desktop "LiberNT Desktop" "\"$GW_SELF\" desktop" "System;"
+    refresh_menu
+    say "added ${#BUILTIN_APPS[@]} programs and the LiberNT desktop to the application menu"
+}
+
+slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//'; }
+
+sync_locked() {
+    local listing line kind name path id count=0 file
+    ensure_ready
+    listing=$(launch_call apps 60 '^end$') || die "LiberNT did not list its programs"
+    menu_support
+    for file in "$APPS_DIR"/golden-window-start-*.desktop; do rm -f "$file"; done
+    rm -rf "$DATA_DIR/apps"
+    mkdir -p "$DATA_DIR/apps"
+    while IFS=$'\t' read -r kind name path; do
+        [ "$kind" = app ] || continue
+        id=start-$(slug "$name")
+        [ "$id" != start- ] || continue
+        [ -f "$DATA_DIR/apps/$id" ] && continue
+        printf '%s' "$path" >"$DATA_DIR/apps/$id"
+        desktop_entry "$id" "$name" "\"$GW_SELF\" open $id" ""
+        count=$((count + 1))
+    done <<<"$listing"
+    refresh_menu
+    say "added $count programs from LiberNT's Start menu"
+}
+
+cmd_sync() { with_lock sync_locked; }
+
+cmd_unmenu() {
+    local file
+    for file in "$APPS_DIR"/golden-window-*.desktop; do rm -f "$file"; done
+    rm -f "$MENU_FILE" "$DIRECTORY_FILE" "$ICON_DIR/golden-window.svg"
+    refresh_menu
+}
+
+usage() { sed -n '2,15p' "$GW_SELF" | sed 's/^# \{0,1\}//'; }
+
+main() {
+    local command=${1:-help}
+    [ $# -gt 0 ] && shift
+    case "$command" in
+        setup) cmd_setup ;;
+        build) cmd_build ;;
+        init) cmd_init ;;
+        start) cmd_start; wait_ready; say "LiberNT is up" ;;
+        stop) cmd_stop ;;
+        status) cmd_status ;;
+        run) cmd_run "$@" ;;
+        open) cmd_open "$@" ;;
+        desktop) cmd_desktop ;;
+        menu) cmd_menu ;;
+        sync) cmd_sync ;;
+        unmenu) cmd_unmenu ;;
+        log) cmd_log "$@" ;;
+        reset) cmd_reset ;;
+        version|--version) echo "golden-window $GW_VERSION (LiberNT ${LIBERNT_COMMIT:0:12})" ;;
+        help|-h|--help) usage ;;
+        *) usage; exit 2 ;;
+    esac
+}
+
+# Sourced by the tests: functions only
+[ "${BASH_SOURCE[0]}" != "$0" ] || main "$@"

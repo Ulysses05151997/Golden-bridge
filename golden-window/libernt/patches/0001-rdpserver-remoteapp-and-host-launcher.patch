@@ -1,0 +1,1328 @@
+diff --git a/base/services/rdpserver/CMakeLists.txt b/base/services/rdpserver/CMakeLists.txt
+index 0feb0e3c..e62e01d2 100644
+--- a/base/services/rdpserver/CMakeLists.txt
++++ b/base/services/rdpserver/CMakeLists.txt
+@@ -15,7 +15,7 @@ else()
+     set(_rdpserver_openssl_license "${RDPSERVER_PAYLOAD_ROOT}/licenses/OpenSSL-LICENSE")
+ endif()
+ 
+-add_executable(rdpserver rdpserver.c agent.c broker.c desktop.c transfer.c transferfs.c gfx.c clearenc.c framemove.c experience.c videodetect.c openh264.c secret.c tilekey.c gfxcaps.c sessionstate.c)
++add_executable(rdpserver rdpserver.c agent.c broker.c desktop.c transfer.c transferfs.c gfx.c clearenc.c framemove.c experience.c videodetect.c openh264.c secret.c tilekey.c gfxcaps.c sessionstate.c rail.c)
+ target_include_directories(rdpserver PRIVATE ${REACTOS_SOURCE_DIR}/sdk/include/libernt/subsys)
+ target_compile_definitions(rdpserver PRIVATE __STDC_NO_THREADS__=1)
+ if(NOT MSVC)
+@@ -29,7 +29,7 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+     target_link_libraries(rdpserver libgcc_eh)
+ endif()
+ set_module_type(rdpserver win32cui)
+-add_importlibs(rdpserver advapi32 bcrypt cfgmgr32 iphlpapi crypt32 dbghelp gdi32 ncrypt ole32 rpcrt4 secur32 shell32 shlwapi user32 winhttp winmm ws2_32 msvcrt kernel32 ntdll)
++add_importlibs(rdpserver advapi32 bcrypt userenv cfgmgr32 iphlpapi crypt32 dbghelp gdi32 ncrypt ole32 rpcrt4 secur32 shell32 shlwapi user32 winhttp winmm ws2_32 msvcrt kernel32 ntdll)
+ add_cd_file(TARGET rdpserver DESTINATION reactos/system32/rdpserver FOR all)
+ add_cd_file(FILE ${_rdpserver_freerdp_license} DESTINATION reactos/system32/rdpserver/licenses NAME_ON_CD FreeRDP-LICENSE FOR all)
+ add_cd_file(FILE ${_rdpserver_openssl_license} DESTINATION reactos/system32/rdpserver/licenses NAME_ON_CD OpenSSL-LICENSE FOR all)
+@@ -51,3 +51,9 @@ endif()
+ add_cd_file(FILE ${_rdpserver_config} DESTINATION reactos/system32/rdpserver FOR all)
+ 
+ add_registry_inf(rdpserver_reg.inf)
++
++# golden-window: starts programs in the signed-in session for the Linux host, over COM2
++add_executable(golden-launch golden-launch.c)
++set_module_type(golden-launch win32gui UNICODE)
++add_importlibs(golden-launch advapi32 shell32 ole32 user32 msvcrt kernel32)
++add_cd_file(TARGET golden-launch DESTINATION reactos/system32/rdpserver FOR all)
+diff --git a/base/services/rdpserver/agent.c b/base/services/rdpserver/agent.c
+index 17c8ac29..4063943c 100644
+--- a/base/services/rdpserver/agent.c
++++ b/base/services/rdpserver/agent.c
+@@ -18,6 +18,8 @@
+ #include <freerdp/error.h>
+ #include <freerdp/settings_types.h>
+ #include <remoteconsole.h>
++#include <userenv.h>
++#include <undocuser.h>
+ #include "agent.h"
+ #include "desktop.h"
+ #include "experience.h"
+@@ -59,6 +61,8 @@ static UINT32 PointerPixels[RDPVDD_POINTER_MAX * RDPVDD_POINTER_MAX];
+ static BYTE PointerTransparent[RDPVDD_POINTER_MAX * RDPVDD_POINTER_MAX];
+ static BYTE PointerMask[RDPVDD_POINTER_MAX * 2 * (RDPVDD_POINTER_MAX / 8)];
+ static AGENT_POINTER_REPLY PointerReply;
++static DWORD AgentSessionId;
++static AGENT_WINDOWS_REPLY WindowsReply;
+ 
+ static BOOL Transfer(BOOL write, void *buffer, DWORD size, DWORD *done)
+ {
+@@ -835,6 +839,186 @@ static void HandleInput(const AGENT_INPUT_REQUEST *request)
+     else if (request->Kind == AGENT_MOUSE) DesktopMouse(&Input, Width, Height, request->Flags, request->X, request->Y);
+ }
+ 
++/* RemoteApp: the shell's own desktop and taskbar stay on the server; every other window goes to the client */
++static BOOL ShellWindow(HWND window)
++{
++    static const WCHAR *const classes[] = {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
++    WCHAR name[64];
++    UINT i;
++    if (!GetClassNameW(window, name, ARRAYSIZE(name))) return FALSE;
++    for (i = 0; i < ARRAYSIZE(classes); i++)
++        if (!_wcsicmp(name, classes[i])) return TRUE;
++    return FALSE;
++}
++
++static BOOL CALLBACK ListWindow(HWND window, LPARAM parameter)
++{
++    AGENT_WINDOWS_REPLY *reply = (AGENT_WINDOWS_REPLY *)parameter;
++    AGENT_WINDOW *item;
++    RECT frame, client;
++    POINT origin = {0, 0};
++    DWORD process = 0;
++    BOOL minimized;
++    if (reply->Count >= AGENT_MAX_WINDOWS) return FALSE;
++    if (!IsWindowVisible(window) || ShellWindow(window)) return TRUE;
++    if (!GetWindowRect(window, &frame)) return TRUE;
++    minimized = IsIconic(window);
++    if (!minimized && (frame.right <= frame.left || frame.bottom <= frame.top)) return TRUE;
++    if (!GetClientRect(window, &client) || !ClientToScreen(window, &origin)) SetRectEmpty(&client);
++    OffsetRect(&client, origin.x, origin.y);
++    item = &reply->Windows[reply->Count++];
++    ZeroMemory(item, sizeof(*item));
++    item->Id = (UINT32)(ULONG_PTR)window;
++    item->OwnerId = (UINT32)(ULONG_PTR)GetWindow(window, GW_OWNER);
++    item->Style = (UINT32)GetWindowLongW(window, GWL_STYLE);
++    item->ExStyle = (UINT32)GetWindowLongW(window, GWL_EXSTYLE);
++    item->ShowState = minimized ? SW_SHOWMINIMIZED : IsZoomed(window) ? SW_SHOWMAXIMIZED : SW_SHOW;
++    GetWindowThreadProcessId(window, &process);
++    item->ProcessId = process;
++    item->Window = frame;
++    item->Client = client;
++    /* InternalGetWindowText reads the text without sending a message a hung window would never answer */
++    InternalGetWindowText(window, item->Title, AGENT_TITLE_CHARS);
++    item->Title[AGENT_TITLE_CHARS - 1] = 0;
++    return TRUE;
++}
++
++static void ListWindows(AGENT_WINDOWS_REPLY *reply)
++{
++    reply->Code = AGENT_WINDOWS;
++    reply->Count = 0;
++    reply->ActiveId = 0;
++    reply->Width = Width;
++    reply->Height = Height;
++    if (!RemoteDisplayShown || !FollowInputDesktop()) return;
++    EnumWindows(ListWindow, (LPARAM)reply);
++    reply->ActiveId = (UINT32)(ULONG_PTR)GetForegroundWindow();
++}
++
++static void CopyRailString(WCHAR *target, const WCHAR *source)
++{
++    memcpy(target, source, AGENT_EXEC_CHARS * sizeof(WCHAR));
++    target[AGENT_EXEC_CHARS - 1] = 0;
++}
++
++/* Start a program the client asked for in this session, as the user signed in to it */
++typedef BOOL (WINAPI *QUERY_USER_TOKEN)(ULONG session, PHANDLE token);
++
++static BOOL QueryUserToken(ULONG session, PHANDLE token)
++{
++    static QUERY_USER_TOKEN query;
++    HMODULE module;
++    if (!query)
++    {
++        module = LoadLibraryW(L"wtsapi32.dll");
++        if (module) query = (QUERY_USER_TOKEN)GetProcAddress(module, "WTSQueryUserToken");
++    }
++    if (!query)
++    {
++        SetLastError(ERROR_PROC_NOT_FOUND);
++        return FALSE;
++    }
++    return query(session, token);
++}
++
++static UINT32 RailExec(const AGENT_RAIL_REQUEST *request, UINT32 *raw)
++{
++    WCHAR program[AGENT_EXEC_CHARS], directory[AGENT_EXEC_CHARS], arguments[AGENT_EXEC_CHARS];
++    WCHAR expanded[MAX_PATH], command[AGENT_EXEC_CHARS * 2 + 8];
++    STARTUPINFOW startup;
++    PROCESS_INFORMATION process;
++    HANDLE token = NULL;
++    void *environment = NULL;
++    BOOL started;
++    CopyRailString(program, request->Program);
++    CopyRailString(directory, request->WorkingDir);
++    CopyRailString(arguments, request->Arguments);
++    *raw = 0;
++    if (!program[0]) return ERROR_INVALID_PARAMETER;
++    if (ExpandEnvironmentStringsW(program, expanded, ARRAYSIZE(expanded)) - 1 < ARRAYSIZE(expanded))
++        wcscpy(program, expanded);
++    if (directory[0] && ExpandEnvironmentStringsW(directory, expanded, ARRAYSIZE(expanded)) - 1 < ARRAYSIZE(expanded))
++        wcscpy(directory, expanded);
++    _snwprintf(command, ARRAYSIZE(command), arguments[0] ? L"\"%ls\" %ls" : L"\"%ls\"", program, arguments);
++    command[ARRAYSIZE(command) - 1] = 0;
++    /* winpr defines its own WTSQueryUserToken: the system's is taken from wtsapi32 by name */
++    if (!QueryUserToken(AgentSessionId, &token))
++    {
++        *raw = GetLastError();
++        Log("RemoteApp: no user token for session %lu error=%lu", AgentSessionId, *raw);
++        return *raw ? *raw : ERROR_NO_TOKEN;
++    }
++    if (!CreateEnvironmentBlock(&environment, token, FALSE)) environment = NULL;
++    ZeroMemory(&startup, sizeof(startup));
++    startup.cb = sizeof(startup);
++    startup.lpDesktop = L"winsta0\\default";
++    startup.dwFlags = STARTF_USESHOWWINDOW;
++    startup.wShowWindow = SW_SHOWNORMAL;
++    started = CreateProcessAsUserW(token, NULL, command, NULL, NULL, FALSE,
++                                   CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE, environment,
++                                   directory[0] ? directory : NULL, &startup, &process);
++    *raw = started ? 0 : GetLastError();
++    if (environment) DestroyEnvironmentBlock(environment);
++    CloseHandle(token);
++    if (!started)
++    {
++        Log("RemoteApp: cannot start %ls error=%lu", command, *raw);
++        return *raw;
++    }
++    AllowSetForegroundWindow(process.dwProcessId);
++    Log("RemoteApp: started %ls as process %lu", command, process.dwProcessId);
++    CloseHandle(process.hThread);
++    CloseHandle(process.hProcess);
++    return ERROR_SUCCESS;
++}
++
++static HWND RailWindow(UINT32 id)
++{
++    HWND window = (HWND)(ULONG_PTR)id;
++    return id && IsWindow(window) ? window : NULL;
++}
++
++static void HandleRail(const AGENT_RAIL_REQUEST *request, AGENT_RAIL_REPLY *reply)
++{
++    HWND window;
++    reply->Code = AGENT_RAIL;
++    reply->Kind = request->Kind;
++    reply->Result = ERROR_SUCCESS;
++    reply->RawResult = 0;
++    if (request->Kind == AGENT_RAIL_EXEC)
++    {
++        reply->Result = RailExec(request, &reply->RawResult);
++        return;
++    }
++    if (!RemoteDisplayShown || !FollowInputDesktop() || !(window = RailWindow(request->WindowId)))
++    {
++        reply->Result = ERROR_INVALID_WINDOW_HANDLE;
++        return;
++    }
++    switch (request->Kind)
++    {
++        case AGENT_RAIL_ACTIVATE:
++            if (!request->Param) break;
++            if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
++            if (!SetForegroundWindow(window)) SwitchToThisWindow(window, TRUE);
++            break;
++        case AGENT_RAIL_COMMAND:
++            PostMessageW(window, WM_SYSCOMMAND, request->Param, 0);
++            break;
++        case AGENT_RAIL_MOVE:
++            SetWindowPos(window, NULL, request->Rect.left, request->Rect.top,
++                         request->Rect.right - request->Rect.left, request->Rect.bottom - request->Rect.top,
++                         SWP_NOZORDER | SWP_NOACTIVATE);
++            break;
++        case AGENT_RAIL_SYSMENU:
++            PostMessageW(window, WM_POPUPSYSTEMMENU, 0, MAKELPARAM(request->Rect.left, request->Rect.top));
++            break;
++        default:
++            reply->Result = ERROR_INVALID_FUNCTION;
++            break;
++    }
++}
++
+ static BOOL Serve(BYTE *message, DWORD size)
+ {
+     AGENT_FRAME_REPLY reply;
+@@ -860,6 +1044,19 @@ static BOOL Serve(BYTE *message, DWORD size)
+             if (size != sizeof(AGENT_CAPTURE_REQUEST)) return FALSE;
+             reply.Code = AGENT_FRAME;
+             return Capture((AGENT_CAPTURE_REQUEST *)message, &reply) && Send(&reply, sizeof(reply));
++        case AGENT_WINDOWS:
++        {
++            if (size != sizeof(AGENT_WINDOWS_REQUEST)) return FALSE;
++            ListWindows(&WindowsReply);
++            return Send(&WindowsReply, FIELD_OFFSET(AGENT_WINDOWS_REPLY, Windows[WindowsReply.Count]));
++        }
++        case AGENT_RAIL:
++        {
++            AGENT_RAIL_REPLY rail;
++            if (size != sizeof(AGENT_RAIL_REQUEST)) return FALSE;
++            HandleRail((AGENT_RAIL_REQUEST *)message, &rail);
++            return Send(&rail, sizeof(rail));
++        }
+         default:
+             return FALSE;
+     }
+@@ -907,7 +1104,14 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+     WCHAR name[128];
+     DWORD session = 0, client = 0, read;
+     HANDLE service;
+-    static AGENT_ATTACH_REQUEST request;
++    static union
++    {
++        AGENT_ATTACH_REQUEST Attach;
++        AGENT_CAPTURE_REQUEST Capture;
++        AGENT_INPUT_REQUEST Input;
++        AGENT_WINDOWS_REQUEST Windows;
++        AGENT_RAIL_REQUEST Rail;
++    } request;
+     BYTE *message = (BYTE *)&request;
+     const DWORD capacity = sizeof(request);
+     Log = log;
+@@ -920,6 +1124,7 @@ int AgentMain(DWORD serviceId, const WCHAR *pipeName, const WCHAR *display, AGEN
+     }
+     RemoteDisplayReady = CreateEventW(NULL, TRUE, FALSE, NULL);
+     ProcessIdToSessionId(GetCurrentProcessId(), &session);
++    AgentSessionId = session;
+     _snwprintf(name, ARRAYSIZE(name), AGENT_PIPE_FORMAT, session, pipeName);
+     name[ARRAYSIZE(name) - 1] = 0;
+     if (!RemoteDisplayReady ||
+diff --git a/base/services/rdpserver/agent.h b/base/services/rdpserver/agent.h
+index beea9fcd..9877ddf5 100644
+--- a/base/services/rdpserver/agent.h
++++ b/base/services/rdpserver/agent.h
+@@ -20,6 +20,20 @@
+ #define AGENT_POINTER 5
+ #define AGENT_FRAME   6
+ 
++/* RemoteApp: the service asks for the session's top-level windows and drives them */
++#define AGENT_WINDOWS 7
++#define AGENT_RAIL    8
++
++#define AGENT_RAIL_EXEC      1
++#define AGENT_RAIL_ACTIVATE  2
++#define AGENT_RAIL_COMMAND   3
++#define AGENT_RAIL_MOVE      4
++#define AGENT_RAIL_SYSMENU   5
++
++#define AGENT_MAX_WINDOWS 96
++#define AGENT_TITLE_CHARS 128
++#define AGENT_EXEC_CHARS  260
++
+ #define AGENT_KEYBOARD 1
+ #define AGENT_UNICODE  2
+ #define AGENT_MOUSE    3
+@@ -92,6 +106,50 @@ typedef struct AGENT_FRAME_REPLY
+     RDPVDD_MOVE Moves[RDPVDD_FRAME_MAX_MOVES];
+ } AGENT_FRAME_REPLY;
+ 
++typedef struct AGENT_WINDOWS_REQUEST
++{
++    ULONG Code;
++} AGENT_WINDOWS_REQUEST;
++
++typedef struct AGENT_WINDOW
++{
++    UINT32 Id, OwnerId;
++    UINT32 Style, ExStyle;
++    UINT32 ShowState;
++    UINT32 ProcessId;
++    RECT Window, Client;
++    WCHAR Title[AGENT_TITLE_CHARS];
++} AGENT_WINDOW;
++
++typedef struct AGENT_WINDOWS_REPLY
++{
++    ULONG Code;
++    ULONG Count;
++    UINT32 ActiveId;
++    LONG Width, Height;
++    AGENT_WINDOW Windows[AGENT_MAX_WINDOWS];
++} AGENT_WINDOWS_REPLY;
++
++typedef struct AGENT_RAIL_REQUEST
++{
++    ULONG Code;
++    ULONG Kind;
++    UINT32 WindowId;
++    UINT32 Param;
++    RECT Rect;
++    WCHAR Program[AGENT_EXEC_CHARS];
++    WCHAR WorkingDir[AGENT_EXEC_CHARS];
++    WCHAR Arguments[AGENT_EXEC_CHARS];
++} AGENT_RAIL_REQUEST;
++
++typedef struct AGENT_RAIL_REPLY
++{
++    ULONG Code;
++    ULONG Kind;
++    UINT32 Result;
++    UINT32 RawResult;
++} AGENT_RAIL_REPLY;
++
+ typedef void (*AGENT_LOG)(const char *fmt, ...);
+ 
+ int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
+diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
+new file mode 100644
+index 00000000..dd17d59f
+--- /dev/null
++++ b/base/services/rdpserver/golden-launch.c
+@@ -0,0 +1,295 @@
++/*
++ * PROJECT:     golden-window guest launcher
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     Start programs in the signed-in session on request of the Linux host
++ *
++ * It runs at sign-in, from the Run key. First it applies the settings the host shares with this
++ * machine: a FAT disk with golden-window\settings.cmd. Then it serves the host on COM2, one request
++ * per line, UTF-8, fields split by tabs:
++ *
++ *   ping                         -> pong
++ *   run <file> <args> <dir>      -> ok <process id> | err <error>
++ *   apps                         -> app <name> <shortcut path> ... end
++ *   shutdown                     -> ok, then the machine powers off
++ *
++ * The programs it starts open on the desktop of this session, which a RemoteApp connection shows on
++ * the host one window at a time.
++ */
++
++#define WIN32_LEAN_AND_MEAN
++#define COBJMACROS
++#include <windows.h>
++#include <shellapi.h>
++#include <shlobj.h>
++#include <stdio.h>
++#include <wchar.h>
++
++#define LAUNCH_PORT L"\\\\.\\COM2"
++#define LAUNCH_LINE 4096
++#define LAUNCH_FIELDS 4
++#define LAUNCH_SETTINGS L"\\golden-window\\settings.cmd"
++#define LAUNCH_SETTINGS_WAIT 120000
++#define LAUNCH_APPS_DEPTH 4
++
++static HANDLE Port = INVALID_HANDLE_VALUE;
++
++static void Trace(const WCHAR *format, ...)
++{
++    WCHAR text[512];
++    va_list args;
++    va_start(args, format);
++    _vsnwprintf(text, ARRAYSIZE(text) - 1, format, args);
++    va_end(args);
++    text[ARRAYSIZE(text) - 1] = 0;
++    OutputDebugStringW(text);
++}
++
++/* Runs golden-window\settings.cmd from the first drive that has it, without a window */
++static void ApplySettings(void)
++{
++    WCHAR script[MAX_PATH], command[MAX_PATH * 2], cmd[MAX_PATH];
++    STARTUPINFOW startup = {sizeof(startup)};
++    PROCESS_INFORMATION process;
++    DWORD drives = GetLogicalDrives(), code = 0;
++    WCHAR letter;
++    if (!GetSystemDirectoryW(cmd, ARRAYSIZE(cmd)) || wcslen(cmd) + 9 >= ARRAYSIZE(cmd)) return;
++    wcscat(cmd, L"\\cmd.exe");
++    for (letter = L'D'; letter <= L'Z'; letter++)
++    {
++        if (!(drives & (1u << (letter - L'A')))) continue;
++        _snwprintf(script, ARRAYSIZE(script), L"%c:%ls", letter, LAUNCH_SETTINGS);
++        script[ARRAYSIZE(script) - 1] = 0;
++        if (GetFileAttributesW(script) == INVALID_FILE_ATTRIBUTES) continue;
++        _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" /d /c \"\"%ls\" %c:\"", cmd, script, letter);
++        command[ARRAYSIZE(command) - 1] = 0;
++        if (!CreateProcessW(cmd, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
++        {
++            Trace(L"golden-launch: cannot run %ls error=%lu\n", script, GetLastError());
++            return;
++        }
++        WaitForSingleObject(process.hProcess, LAUNCH_SETTINGS_WAIT);
++        GetExitCodeProcess(process.hProcess, &code);
++        CloseHandle(process.hThread);
++        CloseHandle(process.hProcess);
++        Trace(L"golden-launch: %ls ended with %lu\n", script, code);
++        return;
++    }
++    Trace(L"golden-launch: no host settings found\n");
++}
++
++static BOOL OpenPort(void)
++{
++    DCB dcb = {sizeof(dcb)};
++    COMMTIMEOUTS timeouts = {0};
++    Port = CreateFileW(LAUNCH_PORT, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
++    if (Port == INVALID_HANDLE_VALUE) return FALSE;
++    if (GetCommState(Port, &dcb))
++    {
++        dcb.BaudRate = CBR_115200;
++        dcb.ByteSize = 8;
++        dcb.Parity = NOPARITY;
++        dcb.StopBits = ONESTOPBIT;
++        dcb.fBinary = TRUE;
++        dcb.fOutxCtsFlow = FALSE;
++        dcb.fOutxDsrFlow = FALSE;
++        dcb.fDtrControl = DTR_CONTROL_ENABLE;
++        dcb.fRtsControl = RTS_CONTROL_ENABLE;
++        dcb.fOutX = FALSE;
++        dcb.fInX = FALSE;
++        SetCommState(Port, &dcb);
++    }
++    /* All zero: a read waits until a byte comes */
++    SetCommTimeouts(Port, &timeouts);
++    return TRUE;
++}
++
++static void Send(const char *text)
++{
++    DWORD written;
++    WriteFile(Port, text, (DWORD)strlen(text), &written, NULL);
++}
++
++/* Sends tab-separated fields, each converted to UTF-8, and a line end */
++static void SendFields(const WCHAR **fields, int count)
++{
++    char line[LAUNCH_LINE];
++    int used = 0, i, n;
++    for (i = 0; i < count; i++)
++    {
++        if (i && used < (int)sizeof(line) - 2) line[used++] = '\t';
++        n = WideCharToMultiByte(CP_UTF8, 0, fields[i], -1, line + used, (int)sizeof(line) - used - 2, NULL, NULL);
++        if (n <= 0) return;
++        used += n - 1;
++    }
++    line[used++] = '\n';
++    line[used] = 0;
++    Send(line);
++}
++
++static int ReadLine(char *line, int capacity)
++{
++    DWORD read;
++    int used = 0;
++    char c;
++    for (;;)
++    {
++        if (!ReadFile(Port, &c, 1, &read, NULL)) return -1;
++        if (!read) continue;
++        if (c == '\r') continue;
++        if (c == '\n') break;
++        if (used < capacity - 1) line[used++] = c;
++    }
++    line[used] = 0;
++    return used;
++}
++
++static int SplitFields(char *line, WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2])
++{
++    int count = 0;
++    char *start = line, *tab;
++    for (count = 0; count < LAUNCH_FIELDS; count++) fields[count][0] = 0;
++    for (count = 0; start && count < LAUNCH_FIELDS; count++)
++    {
++        tab = strchr(start, '\t');
++        if (tab) *tab = 0;
++        if (!MultiByteToWideChar(CP_UTF8, 0, start, -1, fields[count], MAX_PATH * 2)) fields[count][0] = 0;
++        start = tab ? tab + 1 : NULL;
++    }
++    return count;
++}
++
++static void Run(WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2])
++{
++    SHELLEXECUTEINFOW info = {sizeof(info)};
++    WCHAR file[MAX_PATH * 2];
++    char reply[64];
++    if (!fields[1][0])
++    {
++        Send("err\t87\n");
++        return;
++    }
++    if (!ExpandEnvironmentStringsW(fields[1], file, ARRAYSIZE(file))) wcscpy(file, fields[1]);
++    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
++    info.lpFile = file;
++    info.lpParameters = fields[2][0] ? fields[2] : NULL;
++    info.lpDirectory = fields[3][0] ? fields[3] : NULL;
++    info.nShow = SW_SHOWNORMAL;
++    if (!ShellExecuteExW(&info))
++    {
++        DWORD error = GetLastError();
++        Trace(L"golden-launch: cannot start %ls error=%lu\n", file, error);
++        _snprintf(reply, sizeof(reply), "err\t%lu\n", error ? error : ERROR_FILE_NOT_FOUND);
++        Send(reply);
++        return;
++    }
++    _snprintf(reply, sizeof(reply), "ok\t%lu\n", info.hProcess ? GetProcessId(info.hProcess) : 0UL);
++    if (info.hProcess)
++    {
++        AllowSetForegroundWindow(GetProcessId(info.hProcess));
++        CloseHandle(info.hProcess);
++    }
++    Trace(L"golden-launch: started %ls\n", file);
++    Send(reply);
++}
++
++/* Lists the shortcuts under a Start menu folder, as display name and full path */
++static void ListShortcuts(const WCHAR *folder, int depth)
++{
++    WCHAR pattern[MAX_PATH], path[MAX_PATH], name[MAX_PATH];
++    WIN32_FIND_DATAW found;
++    HANDLE search;
++    size_t length;
++    const WCHAR *fields[3];
++    if (depth > LAUNCH_APPS_DEPTH) return;
++    if (_snwprintf(pattern, ARRAYSIZE(pattern), L"%ls\\*", folder) < 0) return;
++    search = FindFirstFileW(pattern, &found);
++    if (search == INVALID_HANDLE_VALUE) return;
++    do
++    {
++        if (!wcscmp(found.cFileName, L".") || !wcscmp(found.cFileName, L"..")) continue;
++        if (_snwprintf(path, ARRAYSIZE(path), L"%ls\\%ls", folder, found.cFileName) < 0) continue;
++        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
++        {
++            ListShortcuts(path, depth + 1);
++            continue;
++        }
++        length = wcslen(found.cFileName);
++        if (length <= 4 || _wcsicmp(found.cFileName + length - 4, L".lnk")) continue;
++        wcsncpy(name, found.cFileName, length - 4);
++        name[length - 4] = 0;
++        fields[0] = L"app";
++        fields[1] = name;
++        fields[2] = path;
++        SendFields(fields, 3);
++    } while (FindNextFileW(search, &found));
++    FindClose(search);
++}
++
++static void Apps(void)
++{
++    static const int folders[] = {CSIDL_COMMON_PROGRAMS, CSIDL_PROGRAMS};
++    WCHAR path[MAX_PATH];
++    int i;
++    for (i = 0; i < (int)ARRAYSIZE(folders); i++)
++        if (SUCCEEDED(SHGetFolderPathW(NULL, folders[i], NULL, SHGFP_TYPE_CURRENT, path))) ListShortcuts(path, 0);
++    Send("end\n");
++}
++
++static void Shutdown(void)
++{
++    HANDLE token;
++    TOKEN_PRIVILEGES privileges = {1};
++    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
++    {
++        if (LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &privileges.Privileges[0].Luid))
++        {
++            privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
++            AdjustTokenPrivileges(token, FALSE, &privileges, 0, NULL, NULL);
++        }
++        CloseHandle(token);
++    }
++    Send("ok\n");
++    if (!ExitWindowsEx(EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
++        Trace(L"golden-launch: cannot power off error=%lu\n", GetLastError());
++}
++
++static void Serve(void)
++{
++    static char line[LAUNCH_LINE];
++    static WCHAR fields[LAUNCH_FIELDS][MAX_PATH * 2];
++    for (;;)
++    {
++        if (ReadLine(line, sizeof(line)) < 0) return;
++        if (!line[0]) continue;
++        SplitFields(line, fields);
++        if (!wcscmp(fields[0], L"ping")) Send("pong\n");
++        else if (!wcscmp(fields[0], L"run")) Run(fields);
++        else if (!wcscmp(fields[0], L"apps")) Apps();
++        else if (!wcscmp(fields[0], L"shutdown")) Shutdown();
++        else Send("err\t1\n");
++    }
++}
++
++int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR commandLine, int show)
++{
++    HANDLE single;
++    (void)instance; (void)previous; (void)commandLine; (void)show;
++    single = CreateMutexW(NULL, TRUE, L"Local\\GoldenWindowLaunch");
++    if (!single || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
++    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
++    ApplySettings();
++    for (;;)
++    {
++        if (!OpenPort())
++        {
++            /* On the first boot the port may not be installed yet */
++            Sleep(5000);
++            continue;
++        }
++        Trace(L"golden-launch: serving the host on COM2\n");
++        Serve();
++        CloseHandle(Port);
++        Port = INVALID_HANDLE_VALUE;
++        Sleep(1000);
++    }
++}
+diff --git a/base/services/rdpserver/rail.c b/base/services/rdpserver/rail.c
+new file mode 100644
+index 00000000..421dd6ef
+--- /dev/null
++++ b/base/services/rdpserver/rail.c
+@@ -0,0 +1,508 @@
++/*
++ * PROJECT:     LiberNT RDP console server
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     RemoteApp (MS-RDPERP): show each window of the session as its own window on the client
++ * COPYRIGHT:   Copyright 2026 the golden-window contributors
++ *
++ * The client's requests arrive on the rail channel's own thread and are queued; the connection's
++ * thread runs them through the agent of the session in RailPoll, which also lists the session's
++ * top-level windows and sends the client the windowing orders for what changed. The desktop itself
++ * is still captured and sent as before: the client cuts each window out of it.
++ */
++
++/* shellapi.h, which a full windows.h brings, defines the NIIF_ names that freerdp/rail.h declares */
++#define WIN32_LEAN_AND_MEAN
++#include "rail.h"
++#include <stdio.h>
++#include <freerdp/rail.h>
++#include <freerdp/window.h>
++#include <freerdp/update.h>
++#include <freerdp/server/rail.h>
++#include <freerdp/channels/wtsvc.h>
++#include "agent.h"
++
++#define RAIL_QUEUE 64
++#define RAIL_SCAN_INTERVAL 100
++#define RAIL_IDLE_GRACE 5000
++/* A connection that never shows a window ends after this long */
++#define RAIL_FIRST_WINDOW_GRACE 120000
++/* "||golden-window" attaches to the windows already open and starts nothing */
++#define RAIL_ATTACH_ALIAS "golden-window"
++#define RAIL_BUILD_NUMBER 0x1DB0
++
++typedef struct RAIL_PENDING
++{
++    AGENT_RAIL_REQUEST Request;
++    UINT16 ExecFlags;
++    BOOL DecodeFailed;
++    BOOL AttachOnly;
++} RAIL_PENDING;
++
++struct RDP_RAIL
++{
++    RailServerContext *Server;
++    rdpContext *Rdp;
++    RAIL_AGENT_CALL Call;
++    void *CallContext;
++    RAIL_LOG Log;
++    CRITICAL_SECTION Lock;
++    RAIL_PENDING Queue[RAIL_QUEUE];
++    UINT32 QueueHead, QueueCount;
++    volatile LONG ClientReady;
++    BOOL HandshakeSent;
++    AGENT_WINDOWS_REPLY Shown;
++    AGENT_WINDOWS_REPLY Scan;
++    UINT32 ShownActive;
++    BOOL ZOrderSent, EverShown, Started;
++    ULONGLONG LastScan, EmptySince, ReadySince;
++};
++
++static RDP_RAIL *RailOf(RailServerContext *context)
++{
++    return (RDP_RAIL *)context->custom;
++}
++
++/* Copies a UTF-8 string of the client into a fixed field of the agent request; FALSE when it does not fit */
++static BOOL Utf8ToRail(WCHAR *target, const char *source)
++{
++    target[0] = 0;
++    if (!source || !*source) return TRUE;
++    if (!MultiByteToWideChar(CP_UTF8, 0, source, -1, target, AGENT_EXEC_CHARS))
++    {
++        target[0] = 0;
++        return FALSE;
++    }
++    target[AGENT_EXEC_CHARS - 1] = 0;
++    return TRUE;
++}
++
++static UINT EnqueueExec(RDP_RAIL *rail, const AGENT_RAIL_REQUEST *request, UINT16 execFlags, BOOL decodeFailed,
++                        BOOL attachOnly)
++{
++    BOOL queued = FALSE;
++    EnterCriticalSection(&rail->Lock);
++    if (rail->QueueCount < RAIL_QUEUE)
++    {
++        RAIL_PENDING *slot = &rail->Queue[(rail->QueueHead + rail->QueueCount) % RAIL_QUEUE];
++        slot->Request = *request;
++        slot->ExecFlags = execFlags;
++        slot->DecodeFailed = decodeFailed;
++        slot->AttachOnly = attachOnly;
++        rail->QueueCount++;
++        queued = TRUE;
++    }
++    LeaveCriticalSection(&rail->Lock);
++    if (!queued) rail->Log("RemoteApp: request %lu for window 0x%08lx dropped, the queue is full",
++                           request->Kind, request->WindowId);
++    /* An error code would end the channel's thread: a dropped request is only logged */
++    return CHANNEL_RC_OK;
++}
++
++static UINT Enqueue(RDP_RAIL *rail, const AGENT_RAIL_REQUEST *request, UINT16 execFlags, BOOL decodeFailed)
++{
++    return EnqueueExec(rail, request, execFlags, decodeFailed, FALSE);
++}
++
++static BOOL Dequeue(RDP_RAIL *rail, RAIL_PENDING *pending)
++{
++    BOOL found = FALSE;
++    EnterCriticalSection(&rail->Lock);
++    if (rail->QueueCount)
++    {
++        *pending = rail->Queue[rail->QueueHead];
++        rail->QueueHead = (rail->QueueHead + 1) % RAIL_QUEUE;
++        rail->QueueCount--;
++        found = TRUE;
++    }
++    LeaveCriticalSection(&rail->Lock);
++    return found;
++}
++
++static void InitRequest(AGENT_RAIL_REQUEST *request, ULONG kind, UINT32 windowId)
++{
++    ZeroMemory(request, sizeof(*request));
++    request->Code = AGENT_RAIL;
++    request->Kind = kind;
++    request->WindowId = windowId;
++}
++
++static UINT ClientHandshake(RailServerContext *context, const RAIL_HANDSHAKE_ORDER *handshake)
++{
++    RDP_RAIL *rail = RailOf(context);
++    rail->Log("RemoteApp: client handshake, build %lu", (unsigned long)handshake->buildNumber);
++    InterlockedExchange(&rail->ClientReady, 1);
++    return CHANNEL_RC_OK;
++}
++
++static UINT ClientStatus(RailServerContext *context, const RAIL_CLIENT_STATUS_ORDER *status)
++{
++    RailOf(context)->Log("RemoteApp: client status 0x%08lx", (unsigned long)status->flags);
++    return CHANNEL_RC_OK;
++}
++
++static UINT ClientExec(RailServerContext *context, const RAIL_EXEC_ORDER *exec)
++{
++    RDP_RAIL *rail = RailOf(context);
++    AGENT_RAIL_REQUEST request;
++    const char *program = exec->RemoteApplicationProgram;
++    BOOL decoded, attachOnly;
++    InitRequest(&request, AGENT_RAIL_EXEC, 0);
++    /* "||alias" names a published application; this server publishes none and starts the name itself */
++    if (program && program[0] == '|' && program[1] == '|') program += 2;
++    attachOnly = program && !_stricmp(program, RAIL_ATTACH_ALIAS);
++    decoded = Utf8ToRail(request.Program, program) &&
++              Utf8ToRail(request.WorkingDir, exec->RemoteApplicationWorkingDir) &&
++              Utf8ToRail(request.Arguments, exec->RemoteApplicationArguments);
++    rail->Log("RemoteApp: client asks to start \"%s\"%s", program ? program : "",
++              attachOnly ? ", which only attaches" : "");
++    return EnqueueExec(rail, &request, exec->flags, !decoded, attachOnly);
++}
++
++static UINT ClientSysparam(RailServerContext *context, const RAIL_SYSPARAM_ORDER *sysparam)
++{
++    (void)context; (void)sysparam;
++    return CHANNEL_RC_OK;
++}
++
++static UINT ClientActivate(RailServerContext *context, const RAIL_ACTIVATE_ORDER *activate)
++{
++    AGENT_RAIL_REQUEST request;
++    InitRequest(&request, AGENT_RAIL_ACTIVATE, activate->windowId);
++    request.Param = activate->enabled ? 1 : 0;
++    return Enqueue(RailOf(context), &request, 0, FALSE);
++}
++
++static UINT ClientSysmenu(RailServerContext *context, const RAIL_SYSMENU_ORDER *sysmenu)
++{
++    AGENT_RAIL_REQUEST request;
++    InitRequest(&request, AGENT_RAIL_SYSMENU, sysmenu->windowId);
++    request.Rect.left = sysmenu->left;
++    request.Rect.top = sysmenu->top;
++    return Enqueue(RailOf(context), &request, 0, FALSE);
++}
++
++static UINT ClientSyscommand(RailServerContext *context, const RAIL_SYSCOMMAND_ORDER *syscommand)
++{
++    AGENT_RAIL_REQUEST request;
++    InitRequest(&request, AGENT_RAIL_COMMAND, syscommand->windowId);
++    request.Param = syscommand->command;
++    return Enqueue(RailOf(context), &request, 0, FALSE);
++}
++
++static UINT ClientWindowMove(RailServerContext *context, const RAIL_WINDOW_MOVE_ORDER *move)
++{
++    AGENT_RAIL_REQUEST request;
++    InitRequest(&request, AGENT_RAIL_MOVE, move->windowId);
++    request.Rect.left = move->left;
++    request.Rect.top = move->top;
++    request.Rect.right = move->right;
++    request.Rect.bottom = move->bottom;
++    return Enqueue(RailOf(context), &request, 0, FALSE);
++}
++
++static UINT16 ExecResultCode(UINT32 error)
++{
++    switch (error)
++    {
++        case ERROR_SUCCESS:
++            return RAIL_EXEC_S_OK;
++        case ERROR_FILE_NOT_FOUND:
++        case ERROR_PATH_NOT_FOUND:
++        case ERROR_BAD_EXE_FORMAT:
++        case ERROR_INVALID_NAME:
++            return RAIL_EXEC_E_FILE_NOT_FOUND;
++        default:
++            return RAIL_EXEC_E_FAIL;
++    }
++}
++
++static BOOL CallAgent(RDP_RAIL *rail, const void *request, DWORD size, void *reply, DWORD capacity, DWORD *read)
++{
++    return rail->Call(rail->CallContext, request, size, reply, capacity, read);
++}
++
++static BOOL RunPending(RDP_RAIL *rail, const RAIL_PENDING *pending)
++{
++    AGENT_RAIL_REPLY reply = {0};
++    DWORD read = 0;
++    UINT32 result;
++    if (pending->Request.Kind == AGENT_RAIL_EXEC && pending->DecodeFailed)
++    {
++        reply.Result = ERROR_INVALID_PARAMETER;
++    }
++    else if (pending->Request.Kind == AGENT_RAIL_EXEC && pending->AttachOnly)
++    {
++        reply.Result = ERROR_SUCCESS;
++    }
++    else
++    {
++        if (!CallAgent(rail, &pending->Request, sizeof(pending->Request), &reply, sizeof(reply), &read)) return FALSE;
++        if (read != sizeof(reply) || reply.Code != AGENT_RAIL) return FALSE;
++    }
++    if (pending->Request.Kind == AGENT_RAIL_EXEC)
++    {
++        RAIL_EXEC_RESULT_ORDER order = {0};
++        result = pending->DecodeFailed ? RAIL_EXEC_E_DECODE_FAILED : ExecResultCode(reply.Result);
++        order.flags = pending->ExecFlags;
++        order.execResult = (UINT16)result;
++        order.rawResult = reply.RawResult ? reply.RawResult : reply.Result;
++        order.exeOrFile.string = (WCHAR *)pending->Request.Program;
++        order.exeOrFile.length = (UINT16)(wcslen(pending->Request.Program) * sizeof(WCHAR));
++        rail->Log("RemoteApp: start of %ls: result %u (error %lu)", pending->Request.Program,
++                  (unsigned)result, (unsigned long)order.rawResult);
++        if (rail->Server->ServerExecResult(rail->Server, &order) != CHANNEL_RC_OK) return FALSE;
++        if (result == RAIL_EXEC_S_OK) rail->LastScan = 0;
++    }
++    else if (reply.Result != ERROR_SUCCESS)
++    {
++        rail->Log("RemoteApp: request %lu for window 0x%08lx failed error=%lu", pending->Request.Kind,
++                  (unsigned long)pending->Request.WindowId, (unsigned long)reply.Result);
++    }
++    return TRUE;
++}
++
++static const AGENT_WINDOW *FindWindowItem(const AGENT_WINDOWS_REPLY *list, UINT32 id)
++{
++    ULONG i;
++    for (i = 0; i < list->Count; i++)
++        if (list->Windows[i].Id == id) return &list->Windows[i];
++    return NULL;
++}
++
++static UINT32 ChangedFields(const AGENT_WINDOW *shown, const AGENT_WINDOW *now)
++{
++    UINT32 fields = 0;
++    if (shown->OwnerId != now->OwnerId) fields |= WINDOW_ORDER_FIELD_OWNER;
++    if (shown->Style != now->Style || shown->ExStyle != now->ExStyle) fields |= WINDOW_ORDER_FIELD_STYLE;
++    if (shown->ShowState != now->ShowState) fields |= WINDOW_ORDER_FIELD_SHOW;
++    if (wcsncmp(shown->Title, now->Title, AGENT_TITLE_CHARS)) fields |= WINDOW_ORDER_FIELD_TITLE;
++    if (shown->Client.left != now->Client.left || shown->Client.top != now->Client.top)
++        fields |= WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET | WINDOW_ORDER_FIELD_WND_CLIENT_DELTA;
++    if (shown->Client.right - shown->Client.left != now->Client.right - now->Client.left ||
++        shown->Client.bottom - shown->Client.top != now->Client.bottom - now->Client.top)
++        fields |= WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE;
++    if (shown->Window.left != now->Window.left || shown->Window.top != now->Window.top)
++        fields |= WINDOW_ORDER_FIELD_WND_OFFSET | WINDOW_ORDER_FIELD_VIS_OFFSET | WINDOW_ORDER_FIELD_WND_CLIENT_DELTA;
++    if (shown->Window.right - shown->Window.left != now->Window.right - now->Window.left ||
++        shown->Window.bottom - shown->Window.top != now->Window.bottom - now->Window.top)
++        fields |= WINDOW_ORDER_FIELD_WND_SIZE | WINDOW_ORDER_FIELD_WND_RECTS | WINDOW_ORDER_FIELD_VISIBILITY;
++    return fields;
++}
++
++#define RAIL_ALL_FIELDS (WINDOW_ORDER_FIELD_OWNER | WINDOW_ORDER_FIELD_STYLE | WINDOW_ORDER_FIELD_SHOW | \
++                         WINDOW_ORDER_FIELD_TITLE | WINDOW_ORDER_FIELD_CLIENT_AREA_OFFSET | \
++                         WINDOW_ORDER_FIELD_CLIENT_AREA_SIZE | WINDOW_ORDER_FIELD_WND_OFFSET | \
++                         WINDOW_ORDER_FIELD_WND_CLIENT_DELTA | WINDOW_ORDER_FIELD_WND_SIZE | \
++                         WINDOW_ORDER_FIELD_WND_RECTS | WINDOW_ORDER_FIELD_VIS_OFFSET | \
++                         WINDOW_ORDER_FIELD_VISIBILITY)
++
++static UINT16 Clamp16(LONG value)
++{
++    return (UINT16)(value < 0 ? 0 : value > 0xFFFF ? 0xFFFF : value);
++}
++
++static BOOL SendWindow(RDP_RAIL *rail, const AGENT_WINDOW *window, UINT32 fields, BOOL created)
++{
++    WINDOW_ORDER_INFO info = {0};
++    WINDOW_STATE_ORDER state = {0};
++    RECTANGLE_16 bounds;
++    LONG width = window->Window.right - window->Window.left;
++    LONG height = window->Window.bottom - window->Window.top;
++    rdpWindowUpdate *update = rail->Rdp->update->window;
++    info.windowId = window->Id;
++    info.fieldFlags = WINDOW_ORDER_TYPE_WINDOW | fields | (created ? WINDOW_ORDER_STATE_NEW : 0);
++    state.ownerWindowId = window->OwnerId;
++    state.style = window->Style;
++    state.extendedStyle = window->ExStyle;
++    state.showState = window->ShowState;
++    state.titleInfo.string = (WCHAR *)window->Title;
++    state.titleInfo.length = (UINT16)(wcsnlen(window->Title, AGENT_TITLE_CHARS) * sizeof(WCHAR));
++    state.clientOffsetX = window->Client.left;
++    state.clientOffsetY = window->Client.top;
++    state.clientAreaWidth = (UINT32)max(0, window->Client.right - window->Client.left);
++    state.clientAreaHeight = (UINT32)max(0, window->Client.bottom - window->Client.top);
++    state.windowOffsetX = window->Window.left;
++    state.windowOffsetY = window->Window.top;
++    state.windowClientDeltaX = window->Client.left - window->Window.left;
++    state.windowClientDeltaY = window->Client.top - window->Window.top;
++    state.windowWidth = (UINT32)max(0, width);
++    state.windowHeight = (UINT32)max(0, height);
++    bounds.left = 0;
++    bounds.top = 0;
++    bounds.right = Clamp16(width);
++    bounds.bottom = Clamp16(height);
++    state.numWindowRects = 1;
++    state.windowRects = &bounds;
++    state.visibleOffsetX = window->Window.left;
++    state.visibleOffsetY = window->Window.top;
++    state.numVisibilityRects = 1;
++    state.visibilityRects = &bounds;
++    return created ? update->WindowCreate(rail->Rdp, &info, &state) : update->WindowUpdate(rail->Rdp, &info, &state);
++}
++
++static BOOL DeleteWindowOrder(RDP_RAIL *rail, UINT32 id)
++{
++    WINDOW_ORDER_INFO info = {0};
++    info.windowId = id;
++    info.fieldFlags = WINDOW_ORDER_TYPE_WINDOW | WINDOW_ORDER_STATE_DELETED;
++    return rail->Rdp->update->window->WindowDelete(rail->Rdp, &info);
++}
++
++static BOOL SameZOrder(const AGENT_WINDOWS_REPLY *a, const AGENT_WINDOWS_REPLY *b)
++{
++    ULONG i;
++    if (a->Count != b->Count) return FALSE;
++    for (i = 0; i < a->Count; i++)
++        if (a->Windows[i].Id != b->Windows[i].Id) return FALSE;
++    return TRUE;
++}
++
++static BOOL SendDesktop(RDP_RAIL *rail, const AGENT_WINDOWS_REPLY *scan, BOOL zorder)
++{
++    WINDOW_ORDER_INFO info = {0};
++    MONITORED_DESKTOP_ORDER desktop = {0};
++    UINT32 ids[AGENT_MAX_WINDOWS];
++    ULONG i;
++    UINT32 active = FindWindowItem(scan, scan->ActiveId) ? scan->ActiveId : 0;
++    info.fieldFlags = WINDOW_ORDER_TYPE_DESKTOP | WINDOW_ORDER_FIELD_DESKTOP_ACTIVE_WND;
++    desktop.activeWindowId = active;
++    if (zorder)
++    {
++        for (i = 0; i < scan->Count; i++) ids[i] = scan->Windows[i].Id;
++        info.fieldFlags |= WINDOW_ORDER_FIELD_DESKTOP_ZORDER;
++        desktop.numWindowIds = scan->Count;
++        desktop.windowIds = ids;
++    }
++    rail->ShownActive = active;
++    return rail->Rdp->update->window->MonitoredDesktop(rail->Rdp, &info, &desktop);
++}
++
++/* Lists the windows of the session and sends the client the orders for what changed since the last list */
++static BOOL SyncWindows(RDP_RAIL *rail)
++{
++    AGENT_WINDOWS_REQUEST request = {AGENT_WINDOWS};
++    AGENT_WINDOWS_REPLY *scan = &rail->Scan, *shown = &rail->Shown;
++    rdpUpdate *update = rail->Rdp->update;
++    DWORD read = 0;
++    ULONG i;
++    BOOL ok = TRUE, painting = FALSE, zorder;
++    if (!CallAgent(rail, &request, sizeof(request), scan, sizeof(*scan), &read)) return FALSE;
++    if (read < FIELD_OFFSET(AGENT_WINDOWS_REPLY, Windows) || scan->Code != AGENT_WINDOWS ||
++        scan->Count > AGENT_MAX_WINDOWS || read != FIELD_OFFSET(AGENT_WINDOWS_REPLY, Windows[scan->Count]))
++        return FALSE;
++    zorder = !rail->ZOrderSent || !SameZOrder(scan, shown);
++    for (i = 0; ok && i < scan->Count; i++)
++    {
++        const AGENT_WINDOW *now = &scan->Windows[i];
++        const AGENT_WINDOW *before = FindWindowItem(shown, now->Id);
++        UINT32 fields = before ? ChangedFields(before, now) : RAIL_ALL_FIELDS;
++        if (!fields) continue;
++        if (!painting) painting = ok = update->BeginPaint(rail->Rdp);
++        if (ok) ok = SendWindow(rail, now, fields, before == NULL);
++    }
++    for (i = 0; ok && i < shown->Count; i++)
++    {
++        if (FindWindowItem(scan, shown->Windows[i].Id)) continue;
++        if (!painting) painting = ok = update->BeginPaint(rail->Rdp);
++        if (ok) ok = DeleteWindowOrder(rail, shown->Windows[i].Id);
++    }
++    if (ok && (zorder || (FindWindowItem(scan, scan->ActiveId) ? scan->ActiveId : 0) != rail->ShownActive))
++    {
++        if (!painting) painting = ok = update->BeginPaint(rail->Rdp);
++        if (ok) ok = SendDesktop(rail, scan, zorder);
++        if (ok && zorder) rail->ZOrderSent = TRUE;
++    }
++    if (painting && !update->EndPaint(rail->Rdp)) ok = FALSE;
++    if (!ok)
++    {
++        rail->Log("RemoteApp: cannot send the window orders");
++        return FALSE;
++    }
++    memcpy(shown, scan, FIELD_OFFSET(AGENT_WINDOWS_REPLY, Windows[scan->Count]));
++    if (scan->Count)
++    {
++        rail->EverShown = TRUE;
++        rail->EmptySince = 0;
++    }
++    else if (rail->EverShown && !rail->EmptySince)
++    {
++        rail->EmptySince = GetTickCount64();
++    }
++    return TRUE;
++}
++
++RDP_RAIL *RailOpen(HANDLE vcm, rdpContext *rdp, RAIL_AGENT_CALL call, void *callContext, RAIL_LOG log)
++{
++    RDP_RAIL *rail = calloc(1, sizeof(*rail));
++    if (!rail) return NULL;
++    rail->Rdp = rdp;
++    rail->Call = call;
++    rail->CallContext = callContext;
++    rail->Log = log;
++    InitializeCriticalSection(&rail->Lock);
++    rail->Server = rail_server_context_new(vcm);
++    if (!rail->Server)
++    {
++        log("RemoteApp: cannot create the rail channel context");
++        RailClose(rail);
++        return NULL;
++    }
++    rail->Server->custom = rail;
++    rail->Server->rdpcontext = rdp;
++    rail->Server->ClientHandshake = ClientHandshake;
++    rail->Server->ClientClientStatus = ClientStatus;
++    rail->Server->ClientExec = ClientExec;
++    rail->Server->ClientSysparam = ClientSysparam;
++    rail->Server->ClientActivate = ClientActivate;
++    rail->Server->ClientSysmenu = ClientSysmenu;
++    rail->Server->ClientSyscommand = ClientSyscommand;
++    rail->Server->ClientWindowMove = ClientWindowMove;
++    if (rail->Server->Start(rail->Server) != CHANNEL_RC_OK)
++    {
++        log("RemoteApp: cannot open the rail channel");
++        RailClose(rail);
++        return NULL;
++    }
++    rail->Started = TRUE;
++    log("RemoteApp: rail channel open");
++    return rail;
++}
++
++int RailPoll(RDP_RAIL *rail)
++{
++    RAIL_PENDING pending;
++    if (!rail->HandshakeSent)
++    {
++        RAIL_HANDSHAKE_ORDER handshake = {RAIL_BUILD_NUMBER};
++        if (rail->Server->ServerHandshake(rail->Server, &handshake) != CHANNEL_RC_OK)
++        {
++            rail->Log("RemoteApp: cannot send the handshake");
++            return RAIL_POLL_ERROR;
++        }
++        rail->HandshakeSent = TRUE;
++    }
++    if (!InterlockedCompareExchange(&rail->ClientReady, 0, 0)) return RAIL_POLL_OK;
++    if (!rail->ReadySince) rail->ReadySince = GetTickCount64();
++    while (Dequeue(rail, &pending))
++        if (!RunPending(rail, &pending)) return RAIL_POLL_ERROR;
++    if (GetTickCount64() - rail->LastScan >= RAIL_SCAN_INTERVAL)
++    {
++        rail->LastScan = GetTickCount64();
++        if (!SyncWindows(rail)) return RAIL_POLL_ERROR;
++    }
++    if (rail->EmptySince && GetTickCount64() - rail->EmptySince >= RAIL_IDLE_GRACE) return RAIL_POLL_IDLE;
++    if (!rail->EverShown && GetTickCount64() - rail->ReadySince >= RAIL_FIRST_WINDOW_GRACE) return RAIL_POLL_IDLE;
++    return RAIL_POLL_OK;
++}
++
++void RailClose(RDP_RAIL *rail)
++{
++    if (!rail) return;
++    if (rail->Server)
++    {
++        if (rail->Started) rail->Server->Stop(rail->Server);
++        rail_server_context_free(rail->Server);
++    }
++    DeleteCriticalSection(&rail->Lock);
++    free(rail);
++}
+diff --git a/base/services/rdpserver/rail.h b/base/services/rdpserver/rail.h
+new file mode 100644
+index 00000000..a2726f4e
+--- /dev/null
++++ b/base/services/rdpserver/rail.h
+@@ -0,0 +1,28 @@
++/*
++ * PROJECT:     LiberNT RDP console server
++ * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
++ * PURPOSE:     RemoteApp (MS-RDPERP): show each window of the session as its own window on the client
++ * COPYRIGHT:   Copyright 2026 the golden-window contributors
++ */
++
++#pragma once
++
++#include <winsock2.h>
++#include <windows.h>
++#include <freerdp/freerdp.h>
++
++typedef struct RDP_RAIL RDP_RAIL;
++
++/* Sends one request to the agent of the session and reads its reply; FALSE when the agent is gone */
++typedef BOOL (*RAIL_AGENT_CALL)(void *context, const void *request, DWORD requestSize,
++                                void *reply, DWORD replyCapacity, DWORD *replySize);
++typedef void (*RAIL_LOG)(const char *fmt, ...);
++
++#define RAIL_POLL_OK    0
++#define RAIL_POLL_ERROR 1
++/* Every window the client was shown has closed: the client can be let go, as a RemoteApp session does */
++#define RAIL_POLL_IDLE  2
++
++RDP_RAIL *RailOpen(HANDLE vcm, rdpContext *rdp, RAIL_AGENT_CALL call, void *callContext, RAIL_LOG log);
++int RailPoll(RDP_RAIL *rail);
++void RailClose(RDP_RAIL *rail);
+diff --git a/base/services/rdpserver/rdpserver.c b/base/services/rdpserver/rdpserver.c
+index 08d129b7..974f79a4 100644
+--- a/base/services/rdpserver/rdpserver.c
++++ b/base/services/rdpserver/rdpserver.c
+@@ -39,6 +39,7 @@
+ #include <freerdp/channels/channels.h>
+ #include <freerdp/channels/drdynvc.h>
+ #include <freerdp/server/disp.h>
++#include <freerdp/rail.h>
+ #include <freerdp/session.h>
+ #include <ntsecapi.h>
+ #include <cfgmgr32.h>
+@@ -49,6 +50,7 @@
+ #include "desktop.h"
+ #include "openh264.h"
+ #include "secret.h"
++#include "rail.h"
+ 
+ typedef ULONG (__cdecl *DEBUG_PRINT)(const char *, ...);
+ static DEBUG_PRINT DebugPrint;
+@@ -117,6 +119,8 @@ typedef struct DESKTOP_CONTEXT
+     UINT32 MoveCount;
+     UINT32 DispChannelId;
+     volatile LONG RequestedSize;
++    RDP_RAIL *Rail;
++    BOOL RailTried;
+ } DESKTOP_CONTEXT;
+ 
+ static void Log(const char *fmt, ...)
+@@ -1073,6 +1077,29 @@ static BOOL Disconnected(DESKTOP_CONTEXT *ctx, const char *reason)
+     return TRUE;
+ }
+ 
++/* RemoteApp: one request to the agent of the session and its reply, between the frames the thread captures */
++static BOOL RailAgentCall(void *context, const void *request, DWORD size, void *reply, DWORD capacity, DWORD *read)
++{
++    DESKTOP_CONTEXT *ctx = context;
++    BOOL ok;
++    *read = 0;
++    if (!ctx->Agent || !AgentEnter(ctx->Agent, ctx->Owner)) return FALSE;
++    ok = AgentWrite(ctx->Agent, request, size) && AgentRead(ctx->Agent, reply, capacity, read, AGENT_TIMEOUT);
++    AgentLeave(ctx->Agent);
++    return ok;
++}
++
++static void OpenRail(DESKTOP_CONTEXT *ctx)
++{
++    ctx->RailTried = TRUE;
++    if (!WTSVirtualChannelManagerIsChannelJoined(ctx->Vcm, RAIL_SVC_CHANNEL_NAME))
++    {
++        Log("RemoteApp: the client asked for RemoteApp without the rail channel");
++        return;
++    }
++    ctx->Rail = RailOpen(ctx->Vcm, &ctx->rdp, RailAgentCall, ctx, Log);
++}
++
+ static DWORD WINAPI ClientThread(void *arg)
+ {
+     freerdp_peer *peer = arg;
+@@ -1107,6 +1134,12 @@ static DWORD WINAPI ClientThread(void *arg)
+         !freerdp_settings_set_bool(settings, FreeRDP_RefreshRect, TRUE) ||
+         !freerdp_settings_set_bool(settings, FreeRDP_SuppressOutput, TRUE) ||
+         !freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32)) goto cleanup;
++    /* RemoteApp: answered only to a client whose Info PDU asks for it (INFO_RAIL) */
++    if (!ControllerMode &&
++        (!freerdp_settings_set_uint32(settings, FreeRDP_RemoteApplicationSupportLevel,
++                                      RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED) ||
++         !freerdp_settings_set_uint32(settings, FreeRDP_RemoteApplicationSupportMask,
++                                      RAIL_LEVEL_SUPPORTED | RAIL_LEVEL_HANDSHAKE_EX_SUPPORTED))) goto cleanup;
+     peer->Capabilities = Capabilities;
+     if (!ControllerMode) peer->Logon = Logon;
+     peer->PostConnect = PostConnect; peer->Activate = Activate;
+@@ -1151,11 +1184,21 @@ static DWORD WINAPI ClientThread(void *arg)
+             if (!CaptureAgent(ctx, capture && !ctx->Suppressed)) break;
+         }
+         if (ctx->Asking && ctx->Agent && !AnswerBusySession(ctx)) break;
++        if (!ControllerMode && ctx->Authorized && ctx->Agent && peer->activated && !ctx->RailTried &&
++            freerdp_settings_get_bool(ctx->rdp.settings, FreeRDP_RemoteApplicationMode)) OpenRail(ctx);
++        if (ctx->Rail && peer->activated)
++        {
++            int rail = RailPoll(ctx->Rail);
++            if (rail == RAIL_POLL_ERROR && Disconnected(ctx, "RemoteApp failed")) break;
++            if (rail == RAIL_POLL_IDLE && Disconnected(ctx, "its last RemoteApp window closed")) break;
++        }
+         SendLogonNotice(ctx);
+         if (Superseded(ctx) && Disconnected(ctx, "replaced by a newer connection")) break;
+         if (capture && ControllerMode && ctx->Authorized && !ctx->Suppressed && !CaptureConsole(ctx)) break;
+     }
+     timeEndPeriod(1);
++    RailClose(ctx->Rail);
++    ctx->Rail = NULL;
+     peer->Disconnect(peer);
+ cleanup:
+     freerdp_peer_context_free(peer);
+diff --git a/base/services/rdpserver/rdpserver_reg.inf b/base/services/rdpserver/rdpserver_reg.inf
+index f296568b..cd41d58c 100644
+--- a/base/services/rdpserver/rdpserver_reg.inf
++++ b/base/services/rdpserver/rdpserver_reg.inf
+@@ -9,3 +9,6 @@ HKLM,"SYSTEM\CurrentControlSet\Services\LiberNTRDPServer","ImagePath",0x00020000
+ HKLM,"SYSTEM\CurrentControlSet\Services\LiberNTRDPServer","ObjectName",0x00000000,"LocalSystem"
+ HKLM,"SYSTEM\CurrentControlSet\Services\LiberNTRDPServer","Start",0x00010001,0x00000002
+ HKLM,"SYSTEM\CurrentControlSet\Services\LiberNTRDPServer","Type",0x00010001,0x00000010
++
++; golden-window: at sign-in, apply the settings the Linux host shares and start programs it asks for
++HKLM,"SOFTWARE\Microsoft\Windows\CurrentVersion\Run","GoldenWindow",0x00020000,"%SystemRoot%\system32\rdpserver\golden-launch.exe"
+diff --git a/sdk/lib/3rdparty/freerdp/CMakeLists.txt b/sdk/lib/3rdparty/freerdp/CMakeLists.txt
+index d74ef200..e479b39e 100644
+--- a/sdk/lib/3rdparty/freerdp/CMakeLists.txt
++++ b/sdk/lib/3rdparty/freerdp/CMakeLists.txt
+@@ -422,6 +422,8 @@ list(APPEND SERVER_SOURCE
+     channels/rdpdr/server/rdpdr_main.c
+     channels/rdpgfx/rdpgfx_common.c
+     channels/rdpgfx/server/rdpgfx_main.c
++    channels/rail/rail_common.c
++    channels/rail/server/rail_main.c
+     channels/server/channels.c
+     server/common/server.c)
+ 
