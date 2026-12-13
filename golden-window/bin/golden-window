@@ -60,6 +60,8 @@ QEMU_PID=$RUN_DIR/qemu.pid
 CLIENT_PID=$RUN_DIR/client.pid
 LAUNCH=$RUN_DIR/launch
 MONITOR=$RUN_DIR/monitor
+# Made once the guest's launcher has said "ready" on its port
+READY=$RUN_DIR/ready
 SERIAL_LOG=$LOG_DIR/serial.log
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -162,9 +164,15 @@ cmd_build() {
         # shellcheck disable=SC1091
         . "$GW_ROSBE/rosbe-env.sh"
         export CCACHE_DIR=${CCACHE_DIR:-$DATA_DIR/ccache}
+        # The debug build's network debugger would take the only network card, and its boot menu
+        # waits for keys on the port golden-launch uses: neither belongs on this machine.
+        boot=(-DBOOTLOADER_DEBUG_PORT=FILE -DBOOTLOADER_TIMEOUT=0)
         if [ ! -f "$BUILD_DIR/build.ninja" ]; then
             ./configure.sh --clang -a amd64 -DENABLE_RDPSERVER=ON -DRDPSERVER_FROM_SOURCE=ON \
-                -DREACTOS_TARGET_NT=0xA00 -DENABLE_CCACHE=1 -DPREINSTALL_IMAGE_SIZE_MB="$GW_DISK_MB"
+                -DREACTOS_TARGET_NT=0xA00 -DENABLE_CCACHE=1 -DPREINSTALL_IMAGE_SIZE_MB="$GW_DISK_MB" "${boot[@]}"
+        elif ! grep -qx 'BOOTLOADER_DEBUG_PORT:STRING=FILE' "$BUILD_DIR/CMakeCache.txt" ||
+             ! grep -qx 'BOOTLOADER_TIMEOUT:STRING=0' "$BUILD_DIR/CMakeCache.txt"; then
+            cmake "$BUILD_DIR" "${boot[@]}"
         fi
         ninja -C "$BUILD_DIR" submodules
         ninja -C "$BUILD_DIR" liberntimg
@@ -220,6 +228,7 @@ write_settings() {
         'rem LiberNT'"'"'s first-run wizard would open on the Linux desktop; golden-window has made the account' \
         'reg delete "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" /v OOBE /f >nul 2>&1' \
         'taskkill /f /im oobe.exe >nul 2>&1' \
+        'exit /b 0' \
         >"$SHARE/golden-window/settings.cmd"
 }
 
@@ -257,7 +266,7 @@ cmd_start() {
     mkdir -p "$RUN_DIR" "$LOG_DIR"
     chmod 700 "$RUN_DIR"
     write_settings
-    rm -f "$LAUNCH.in" "$LAUNCH.out" "$MONITOR.in" "$MONITOR.out" "$CLIENT_PID"
+    rm -f "$LAUNCH.in" "$LAUNCH.out" "$MONITOR.in" "$MONITOR.out" "$CLIENT_PID" "$READY"
     mkfifo -m 600 "$LAUNCH.in" "$LAUNCH.out" "$MONITOR.in" "$MONITOR.out"
     if kvm_usable; then accel=kvm cpu=host
     else
@@ -295,19 +304,49 @@ cmd_start() {
 
 # Sends one request to golden-launch in the guest and prints its answer up to the line that ends it.
 # $1: the request, its fields split by tabs; $2: seconds to wait; $3: regex of the last line.
+# A read that times out keeps the part of a line it got; the caller adds it to the next read.
 launch_call() {
-    local request=$1 wait=$2 last=$3 out line deadline
+    local request=$1 wait=$2 last=$3 out line part='' deadline
+    [ -p "$LAUNCH.out" ] || return 1
     exec {out}<>"$LAUNCH.out"
     while IFS= read -r -t 0.05 -u "$out" line; do :; done
     printf '%s\n' "$request" >"$LAUNCH.in"
     deadline=$((SECONDS + wait))
     while [ "$SECONDS" -lt "$deadline" ]; do
         if IFS= read -r -t 1 -u "$out" line; then
-            line=${line%$'\r'}
+            line=$part${line%$'\r'} part=
             [ "$line" = pong ] && [ "$request" != ping ] && continue
+            [ "$line" = ready ] && continue
             printf '%s\n' "$line"
             [[ $line =~ $last ]] && { exec {out}<&-; return 0; }
+        else
+            part+=$line
         fi
+    done
+    exec {out}<&-
+    return 1
+}
+
+# Listens up to $1 seconds for the guest's launcher to say "ready". Until it has, the host sends
+# nothing on that port: the firmware reads the port as a keyboard, and a keypress stops the boot.
+heard_ready() {
+    local wait=$1 out line part='' deadline
+    [ -f "$READY" ] && return 0
+    [ -p "$LAUNCH.out" ] || return 1
+    exec {out}<>"$LAUNCH.out"
+    deadline=$((SECONDS + wait))
+    while :; do
+        if IFS= read -r -t 1 -u "$out" line; then
+            line=$part${line%$'\r'} part=
+            if [ "$line" = ready ] || [ "$line" = pong ]; then
+                : >"$READY"
+                exec {out}<&-
+                return 0
+            fi
+        else
+            part+=$line
+        fi
+        [ "$SECONDS" -lt "$deadline" ] || break
     done
     exec {out}<&-
     return 1
@@ -318,7 +357,7 @@ wait_ready() {
     local deadline=$((SECONDS + GW_BOOT_TIMEOUT)) shown=
     while [ "$SECONDS" -lt "$deadline" ]; do
         vm_running || die "the machine stopped; see $SERIAL_LOG and $LOG_DIR/qemu.log"
-        if launch_call ping 5 '^pong$' >/dev/null; then return 0; fi
+        if heard_ready 5 && launch_call ping 5 '^pong$' >/dev/null; then return 0; fi
         if [ -z "$shown" ]; then say "waiting for LiberNT to start"; shown=1; fi
     done
     die "LiberNT did not answer in ${GW_BOOT_TIMEOUT}s; see $SERIAL_LOG"
@@ -343,7 +382,7 @@ cmd_stop() {
     local deadline
     vm_running || { say "not running"; return 0; }
     client_running && kill "$(cat "$CLIENT_PID")" 2>/dev/null || true
-    if launch_call shutdown 10 '^ok' >/dev/null; then say "shutting LiberNT down"
+    if heard_ready 1 && launch_call shutdown 10 '^ok' >/dev/null; then say "shutting LiberNT down"
     else printf 'system_powerdown\n' >"$MONITOR.in"; say "asking LiberNT to power off"
     fi
     deadline=$((SECONDS + 120))
@@ -354,13 +393,13 @@ cmd_stop() {
         sleep 3
         vm_running && kill "$(cat "$QEMU_PID")"
     fi
-    rm -f "$QEMU_PID"
+    rm -f "$QEMU_PID" "$READY"
 }
 
 cmd_status() {
     if vm_running; then
         echo "machine: running (pid $(cat "$QEMU_PID")), Remote Desktop on 127.0.0.1:$GW_PORT"
-        if launch_call ping 3 '^pong$' >/dev/null; then echo "LiberNT: signed in and answering"
+        if heard_ready 1 && launch_call ping 3 '^pong$' >/dev/null; then echo "LiberNT: signed in and answering"
         else echo "LiberNT: starting"; fi
     else
         echo "machine: stopped"

@@ -22,6 +22,18 @@ check() {
 mkdir -p "$RUN_DIR"
 mkfifo "$LAUNCH.in" "$LAUNCH.out"
 
+# Until the guest says "ready" the host only listens: the firmware reads that port as a keyboard
+exec {guest_in}<>"$LAUNCH.in" {guest_out}<>"$LAUNCH.out"
+heard_ready 1; status=$?
+check "a silent guest is not ready" "1" "$status"
+check "the host sends nothing before ready" "" "$(IFS= read -r -t 0.2 -u "$guest_in" line; printf '%s' "$line")"
+( printf 're' >&"$guest_out"; sleep 1.5; printf 'ady\r\n' >&"$guest_out" ) &
+heard_ready 5; status=$?
+wait $!
+check "a ready line split across reads is heard" "0" "$status"
+check "the host remembers that the guest is ready" "1" "$([ -f "$READY" ] && echo 1 || echo 0)"
+exec {guest_in}<&- {guest_out}<&-
+
 # The fake guest: golden-launch's protocol. A request "run" is answered after a late pong,
 # as when the guest answers pings that waited in the serial port before it started.
 (
@@ -38,6 +50,8 @@ mkfifo "$LAUNCH.in" "$LAUNCH.out"
                   printf 'app\tNotepad\tC:\\duplicate.lnk\n' >&4
                   printf 'end\n' >&4 ;;
             shutdown) printf 'ok\n' >&4 ;;
+            slow) printf 'ok\t4' >&4; sleep 1.5; printf '242\n' >&4 ;;
+            restarted) printf 'ready\nok\n' >&4 ;;
             silent) ;;
         esac
     done
@@ -54,6 +68,8 @@ launch_call silent 2 '^ok' >/dev/null; status=$?
 check "no answer times out" "1" "$status"
 check "the timeout is the one asked for" "1" "$(( SECONDS - start <= 4 ))"
 check "shutdown is acknowledged" "ok" "$(launch_call shutdown 5 '^ok')"
+check "a line split across reads stays whole" "ok"$'\t'"4242" "$(launch_call slow 5 '^ok')"
+check "a ready line is not an answer" "ok" "$(launch_call restarted 5 '^ok')"
 
 ensure_ready() { :; }
 refresh_menu() { :; }
@@ -74,6 +90,7 @@ check "settings.cmd sets the password" "net user Administrator Gw-Test123 >nul"$
     "$(grep '^net user' "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd turns Remote Desktop on" "1" "$(grep -c 'fDenyTSConnections /t REG_DWORD /d 0' "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd is private" "600" "$(stat -c %a "$SHARE/golden-window/settings.cmd")"
+check "settings.cmd ends with success" "exit /b 0"$'\r' "$(tail -n 1 "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd closes the first-run wizard" "2" "$(grep -c -e '/v OOBE /f' -e 'taskkill /f /im oobe.exe' "$SHARE/golden-window/settings.cmd")"
 
 GW_RDP_EXTRA='/scale:140 -wallpaper'

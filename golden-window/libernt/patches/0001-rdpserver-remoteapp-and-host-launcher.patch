@@ -361,10 +361,10 @@ index beea9fcd..9877ddf5 100644
  int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
 diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
 new file mode 100644
-index 00000000..363de4d0
+index 00000000..edcabbc1
 --- /dev/null
 +++ b/base/services/rdpserver/golden-launch.c
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,390 @@
 +/*
 + * PROJECT:     golden-window guest launcher
 + * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
@@ -378,6 +378,9 @@ index 00000000..363de4d0
 + *   run <file> <args> <dir>      -> ok <process id> | err <error>
 + *   apps                         -> app <name> <shortcut path> ... end
 + *   shutdown                     -> ok, then the machine powers off
++ *
++ * It says "ready" on each port it opens. The host sends nothing before that: until the system has
++ * the port, the firmware reads it as a keyboard.
 + *
 + * The programs it starts open on the desktop of this session, which a RemoteApp connection shows on
 + * the host one window at a time.
@@ -514,7 +517,7 @@ index 00000000..363de4d0
 +{
 +    HKEY key;
 +    WCHAR value[64], name[16];
-+    DWORD index, valueLength, nameSize, type;
++    DWORD index, valueLength, nameSize, type, written;
 +    HANDLE handle;
 +    int i;
 +    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, LAUNCH_PORTS_KEY, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return;
@@ -534,6 +537,7 @@ index 00000000..363de4d0
 +        wcsncpy(Ports[PortCount].Name, name, ARRAYSIZE(Ports[PortCount].Name) - 1);
 +        PortCount++;
 +        Trace(L"golden-launch: serving the host on %ls\n", name);
++        WriteFile(handle, "ready\n", 6, &written, NULL);
 +    }
 +    RegCloseKey(key);
 +}
