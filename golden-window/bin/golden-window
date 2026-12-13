@@ -62,9 +62,13 @@ LAUNCH=$RUN_DIR/launch
 MONITOR=$RUN_DIR/monitor
 SERIAL_LOG=$LOG_DIR/serial.log
 
-say() { printf 'golden-window: %s\n' "$*" >&2; }
-die() { say "$*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+# Started from the application menu there is no terminal: messages go to the desktop's notifications
+say() {
+    printf 'golden-window: %s\n' "$*" >&2
+    if [ ! -t 2 ] && have notify-send; then notify-send -a golden-window -i golden-window golden-window "$*" 2>/dev/null || true; fi
+}
+die() { say "$*"; exit 1; }
 
 # ---------------------------------------------------------------------------------------------
 # Host checks

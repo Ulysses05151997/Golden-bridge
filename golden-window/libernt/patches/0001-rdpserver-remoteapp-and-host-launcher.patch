@@ -361,10 +361,10 @@ index beea9fcd..9877ddf5 100644
  int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
 diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
 new file mode 100644
-index 00000000..dd17d59f
+index 00000000..4a41f2b5
 --- /dev/null
 +++ b/base/services/rdpserver/golden-launch.c
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,307 @@
 +/*
 + * PROJECT:     golden-window guest launcher
 + * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
@@ -397,6 +397,7 @@ index 00000000..dd17d59f
 +#define LAUNCH_SETTINGS L"\\golden-window\\settings.cmd"
 +#define LAUNCH_SETTINGS_WAIT 120000
 +#define LAUNCH_APPS_DEPTH 4
++#define LAUNCH_POLL 50
 +
 +static HANDLE Port = INVALID_HANDLE_VALUE;
 +
@@ -427,7 +428,7 @@ index 00000000..dd17d59f
 +        _snwprintf(script, ARRAYSIZE(script), L"%c:%ls", letter, LAUNCH_SETTINGS);
 +        script[ARRAYSIZE(script) - 1] = 0;
 +        if (GetFileAttributesW(script) == INVALID_FILE_ATTRIBUTES) continue;
-+        _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" /d /c \"\"%ls\" %c:\"", cmd, script, letter);
++        _snwprintf(command, ARRAYSIZE(command), L"\"%ls\" /d /c %ls %c:", cmd, script, letter);
 +        command[ARRAYSIZE(command) - 1] = 0;
 +        if (!CreateProcessW(cmd, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
 +        {
@@ -465,7 +466,8 @@ index 00000000..dd17d59f
 +        dcb.fInX = FALSE;
 +        SetCommState(Port, &dcb);
 +    }
-+    /* All zero: a read waits until a byte comes */
++    /* A read returns at once with what has arrived: a read left waiting would hold a system worker thread */
++    timeouts.ReadIntervalTimeout = MAXDWORD;
 +    SetCommTimeouts(Port, &timeouts);
 +    return TRUE;
 +}
@@ -495,13 +497,23 @@ index 00000000..dd17d59f
 +
 +static int ReadLine(char *line, int capacity)
 +{
-+    DWORD read;
++    static char buffer[256];
++    static DWORD filled, next;
 +    int used = 0;
 +    char c;
 +    for (;;)
 +    {
-+        if (!ReadFile(Port, &c, 1, &read, NULL)) return -1;
-+        if (!read) continue;
++        if (next == filled)
++        {
++            next = filled = 0;
++            if (!ReadFile(Port, buffer, sizeof(buffer), &filled, NULL)) return -1;
++            if (!filled)
++            {
++                Sleep(LAUNCH_POLL);
++                continue;
++            }
++        }
++        c = buffer[next++];
 +        if (c == '\r') continue;
 +        if (c == '\n') break;
 +        if (used < capacity - 1) line[used++] = c;
