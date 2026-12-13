@@ -93,6 +93,20 @@ check "settings.cmd is private" "600" "$(stat -c %a "$SHARE/golden-window/settin
 check "settings.cmd ends with success" "exit /b 0"$'\r' "$(tail -n 1 "$SHARE/golden-window/settings.cmd")"
 check "settings.cmd closes the first-run wizard" "2" "$(grep -c -e '/v OOBE /f' -e 'taskkill /f /im oobe.exe' "$SHARE/golden-window/settings.cmd")"
 
+# Programs that outlive a command (QEMU, the client) must not keep its lock, or every later command waits
+mkdir -p "$LOG_DIR"
+with_lock without_lock sh -c 'sleep 30 & echo $! >"$1"' sh "$TMP/daemon.pid"
+check "a program left running does not keep the lock" "0" "$(flock -n "$RUN_DIR/lock" true; echo $?)"
+kill "$(cat "$TMP/daemon.pid")"
+printf '#!/bin/sh\nexec sleep 30\n' >"$TMP/client"
+chmod +x "$TMP/client"
+rdp_client() { echo "$TMP/client"; }
+with_lock ensure_windows
+check "the client does not keep the lock" "0" "$(flock -n "$RUN_DIR/lock" true; echo $?)"
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$(cat "/proc/$(cat "$CLIENT_PID")/comm" 2>/dev/null)" = sleep ] && break; sleep 0.2; done
+check "the saved pid is the client's own" "sleep" "$(cat "/proc/$(cat "$CLIENT_PID")/comm" 2>/dev/null)"
+kill "$(cat "$CLIENT_PID")"
+
 GW_RDP_EXTRA='/scale:140 -wallpaper'
 args=$(rdp_args app)
 check "the client attaches without starting anything" "1" "$(grep -cx '/app:program:||golden-window,name:golden-window' <<<"$args")"

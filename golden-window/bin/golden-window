@@ -299,7 +299,7 @@ cmd_start() {
           -chardev "pipe,id=monitor,path=$(qarg "$MONITOR")" -mon chardev=monitor,mode=readline
           -display none -daemonize -pidfile "$QEMU_PID")
     say "starting LiberNT ($accel, ${GW_MEMORY} MB, $GW_CPUS processors)"
-    "$qemu" "${args[@]}" 2>>"$LOG_DIR/qemu.log" || die "QEMU did not start; see $LOG_DIR/qemu.log"
+    without_lock "$qemu" "${args[@]}" 2>>"$LOG_DIR/qemu.log" || die "QEMU did not start; see $LOG_DIR/qemu.log"
 }
 
 # Sends one request to golden-launch in the guest and prints its answer up to the line that ends it.
@@ -364,12 +364,18 @@ wait_ready() {
 }
 
 with_lock() {
-    local lock
     mkdir -p "$RUN_DIR"
-    exec {lock}>"$RUN_DIR/lock"
-    flock "$lock"
+    exec {LOCK_FD}>"$RUN_DIR/lock"
+    flock "$LOCK_FD"
     "$@"
-    exec {lock}>&-
+    exec {LOCK_FD}>&-
+    LOCK_FD=
+}
+
+# Runs a program that outlives this command without the lock: one that kept it would hold it as long
+# as it runs, and every later command would wait for it
+without_lock() {
+    if [ -n "${LOCK_FD:-}" ]; then "$@" {LOCK_FD}>&-; else "$@"; fi
 }
 
 ensure_ready() {
@@ -441,8 +447,10 @@ ensure_windows() {
     local client
     client_running && return 0
     client=$(rdp_client)
-    GW_RDP_ARGS=$(rdp_args app) setsid "$client" /args-from:env:GW_RDP_ARGS \
-        >>"$LOG_DIR/client.log" 2>&1 </dev/null &
+    (
+        if [ -n "${LOCK_FD:-}" ]; then exec {LOCK_FD}>&-; fi
+        GW_RDP_ARGS=$(rdp_args app) exec setsid "$client" /args-from:env:GW_RDP_ARGS
+    ) >>"$LOG_DIR/client.log" 2>&1 </dev/null &
     echo $! >"$CLIENT_PID"
 }
 
