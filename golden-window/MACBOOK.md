@@ -71,10 +71,11 @@ Open a terminal (Konsole) and run:
 curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Then open a new terminal and run:
+Open a new terminal and run `claude`. Sign in there with `/login`.
+
+Then, in another new terminal, run:
 
 ```
-claude                  # sign in with /login, then close this terminal
 claude remote-control   # leave this running
 ```
 
