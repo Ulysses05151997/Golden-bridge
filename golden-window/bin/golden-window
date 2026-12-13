@@ -279,8 +279,8 @@ cmd_start() {
     args=(-name golden-window -machine q35 -accel "$accel" -cpu "$cpu" -smp "$GW_CPUS" -m "$GW_MEMORY"
           "${firmware[@]}"
           -vga std -usb -device usb-tablet
-          -drive "if=none,id=system,format=qcow2,file=$(qarg "$DISK")" -device ide-hd,drive=system,bootindex=0
-          -drive "if=none,id=share,format=raw,readonly=on,file=fat:$(qarg "$SHARE")" -device ide-hd,drive=share
+          -drive "if=none,id=system,format=qcow2,file=$(qarg "$DISK")" -device ide-hd,drive=system,bus=ide.0,bootindex=0
+          -drive "if=none,id=share,format=raw,readonly=on,file=fat:$(qarg "$SHARE")" -device usb-storage,drive=share
           -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$GW_PORT-:3389" -device "$GW_NIC,netdev=net0"
           -serial "file:$(qarg "$SERIAL_LOG")"
           -chardev "pipe,id=launch,path=$(qarg "$LAUNCH")" -serial chardev:launch

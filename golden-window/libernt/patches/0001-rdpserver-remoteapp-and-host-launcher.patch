@@ -361,10 +361,10 @@ index beea9fcd..9877ddf5 100644
  int AgentMain(DWORD service, const WCHAR *pipe, const WCHAR *display, AGENT_LOG log);
 diff --git a/base/services/rdpserver/golden-launch.c b/base/services/rdpserver/golden-launch.c
 new file mode 100644
-index 00000000..4a41f2b5
+index 00000000..2dec8053
 --- /dev/null
 +++ b/base/services/rdpserver/golden-launch.c
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,321 @@
 +/*
 + * PROJECT:     golden-window guest launcher
 + * LICENSE:     GPL-3.0-or-later (https://spdx.org/licenses/GPL-3.0-or-later)
@@ -396,6 +396,9 @@ index 00000000..4a41f2b5
 +#define LAUNCH_FIELDS 4
 +#define LAUNCH_SETTINGS L"\\golden-window\\settings.cmd"
 +#define LAUNCH_SETTINGS_WAIT 120000
++/* The host's disk is a USB stick, which can be mounted after sign-in */
++#define LAUNCH_SETTINGS_TRIES 60
++#define LAUNCH_SETTINGS_PAUSE 2000
 +#define LAUNCH_APPS_DEPTH 4
 +#define LAUNCH_POLL 50
 +
@@ -412,15 +415,15 @@ index 00000000..4a41f2b5
 +    OutputDebugStringW(text);
 +}
 +
-+/* Runs golden-window\settings.cmd from the first drive that has it, without a window */
-+static void ApplySettings(void)
++/* Runs golden-window\settings.cmd from the first drive that has it, without a window; FALSE when none has it */
++static BOOL RunSettings(void)
 +{
 +    WCHAR script[MAX_PATH], command[MAX_PATH * 2], cmd[MAX_PATH];
 +    STARTUPINFOW startup = {sizeof(startup)};
 +    PROCESS_INFORMATION process;
 +    DWORD drives = GetLogicalDrives(), code = 0;
 +    WCHAR letter;
-+    if (!GetSystemDirectoryW(cmd, ARRAYSIZE(cmd)) || wcslen(cmd) + 9 >= ARRAYSIZE(cmd)) return;
++    if (!GetSystemDirectoryW(cmd, ARRAYSIZE(cmd)) || wcslen(cmd) + 9 >= ARRAYSIZE(cmd)) return TRUE;
 +    wcscat(cmd, L"\\cmd.exe");
 +    for (letter = L'D'; letter <= L'Z'; letter++)
 +    {
@@ -433,14 +436,25 @@ index 00000000..4a41f2b5
 +        if (!CreateProcessW(cmd, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process))
 +        {
 +            Trace(L"golden-launch: cannot run %ls error=%lu\n", script, GetLastError());
-+            return;
++            return TRUE;
 +        }
 +        WaitForSingleObject(process.hProcess, LAUNCH_SETTINGS_WAIT);
 +        GetExitCodeProcess(process.hProcess, &code);
 +        CloseHandle(process.hThread);
 +        CloseHandle(process.hProcess);
 +        Trace(L"golden-launch: %ls ended with %lu\n", script, code);
-+        return;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static void ApplySettings(void)
++{
++    int i;
++    for (i = 0; i < LAUNCH_SETTINGS_TRIES; i++)
++    {
++        if (RunSettings()) return;
++        Sleep(LAUNCH_SETTINGS_PAUSE);
 +    }
 +    Trace(L"golden-launch: no host settings found\n");
 +}
