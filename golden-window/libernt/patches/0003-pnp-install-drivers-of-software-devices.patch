@@ -1,0 +1,24 @@
+diff --git a/ntos/io/pnpmgr/pnpstate.c b/ntos/io/pnpmgr/pnpstate.c
+index 8566dedb..0b52ba14 100644
+--- a/ntos/io/pnpmgr/pnpstate.c
++++ b/ntos/io/pnpmgr/pnpstate.c
+@@ -997,6 +997,7 @@ PiAttachDeviceDrivers(
+     PVOID Previous;
+     NTSTATUS AddStatus;
+     NTSTATUS Status;
++    static const UNICODE_STRING SoftwareDevicePrefix = RTL_CONSTANT_STRING(L"SWD\\");
+     ULONG ConfigFlags;
+     HANDLE ClassKey;
+     ULONG Index;
+@@ -1052,7 +1053,10 @@ PiAttachDeviceDrivers(
+             PiSetDevNodeProblem(DeviceNode, CM_PROB_FAILED_INSTALL);
+ 
+             /* Windows 11 never offers a device user mode created under the root (CM_Create_DevInst) */
+-            if (!(ConfigFlags & CONFIGFLAG_FAILEDINSTALL) && DeviceNode->Parent != IopRootDeviceNode)
++            /* but installs the driver of one SwDeviceCreate made, which LiberNT also puts under the root */
++            if (!(ConfigFlags & CONFIGFLAG_FAILEDINSTALL) &&
++                (DeviceNode->Parent != IopRootDeviceNode ||
++                 RtlPrefixUnicodeString(&SoftwareDevicePrefix, &DeviceNode->InstancePath, TRUE)))
+             {
+                 IopQueueDeviceInstallEvent(&GUID_DEVICE_ENUMERATED, &DeviceNode->InstancePath);
+             }
