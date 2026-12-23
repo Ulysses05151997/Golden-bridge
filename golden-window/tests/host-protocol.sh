@@ -115,4 +115,57 @@ check "the client gets the password from its environment" "1" "$(grep -cx '/p:Gw
 check "extra client options are passed one per line" "/scale:140|-wallpaper" "$(tail -2 <<<"$args" | paste -sd '|')"
 check "the desktop is not a RemoteApp" "0" "$(rdp_args desktop | grep -c '^/app')"
 
+# Mac programs. The root partition is found by name in a GPT made here: entries at LBA 2,
+# an ESP first, the root second at LBA 133120
+gpt=$TMP/disk.img
+truncate -s 64K "$gpt"
+put() { printf "$2" | dd of="$gpt" bs=1 seek="$1" conv=notrunc 2>/dev/null; }
+utf16() { printf '%s' "$1" | sed 's/./&\\x00/g'; }
+put 512 'EFI PART'
+put 584 '\x02\x00\x00\x00\x00\x00\x00\x00'
+put 592 '\x80\x00\x00\x00'
+put 596 '\x80\x00\x00\x00'
+put $((1024 + 32)) '\x00\x08\x00\x00\x00\x00\x00\x00'
+put $((1024 + 56)) "$(utf16 'EFI System Partition')"
+put $((1152 + 32)) '\x00\x08\x02\x00\x00\x00\x00\x00'
+put $((1152 + 56)) "$(utf16 'Darwin ext4 Root')"
+check "the root partition is found by its GPT name" "68157440" "$(gpt_offset "$gpt" 'Darwin ext4 Root')"
+check "a missing partition is an error" "1" "$(gpt_offset "$gpt" 'Linux'; echo $?)"
+check "a disk without a GPT is an error" "1" "$(gpt_offset "$TMP/daemon.pid" "Darwin ext4 Root"; echo $?)"
+
+MAC_ROOT=$TMP/darwin
+app="$MAC_ROOT/Applications/Text Editor.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$MAC_ROOT/sbin" "$MAC_ROOT/Applications/.Hidden.app"
+cat >"$app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>TextEditor</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.png</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.puredarwin.TextEditor</string>
+	<key>CFBundleName</key>
+	<string>Text Editor</string>
+</dict>
+</plist>
+EOF
+: >"$app/Contents/MacOS/TextEditor"
+: >"$app/Contents/Resources/AppIcon.png"
+: >"$MAC_ROOT/sbin/launchd"
+chmod +x "$MAC_ROOT/sbin/launchd"
+check "an Info.plist value is read" "org.puredarwin.TextEditor" "$(plist_value "$app/Contents/Info.plist" CFBundleIdentifier)"
+check "an app is found by its name" "$app/Contents/MacOS/TextEditor" "$(mac_resolve 'Text Editor')"
+check "an app is found by its bundle" "$app/Contents/MacOS/TextEditor" "$(mac_resolve "$app")"
+check "an unknown app is an error" "1" "$(mac_resolve Nothing; echo $?)"
+check "hidden apps are not listed" "$app" "$(mac_apps)"
+mac_menu 2>/dev/null
+entry=$APPS_DIR/golden-window-mac-text-editor.desktop
+check "the menu entry runs the app" "Exec=\"$GW_SELF\" mac run \"$app\"" "$(grep '^Exec=' "$entry")"
+check "the menu entry shows the app's icon" "Icon=$app/Contents/Resources/AppIcon.png" "$(grep '^Icon=' "$entry")"
+check "the menu entry matches the window's app_id" "StartupWMClass=org.puredarwin.TextEditor" "$(grep '^StartupWMClass=' "$entry")"
+check "Mac programs get a menu folder of their own" "1" "$(grep -c '<Category>X-GoldenWindowMac</Category>' "$MAC_MENU_FILE")"
+check "a run directory under /tmp is refused" "1" "$(MAC_RUN=/tmp/x WAYLAND_DISPLAY=w PDLINUX_BIN=/bin/true; (mac_check) 2>/dev/null; echo $?)"
+
 exit $FAILED

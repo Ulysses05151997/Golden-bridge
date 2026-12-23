@@ -11,6 +11,12 @@
 #   golden-window desktop       the whole LiberNT desktop in one window
 #   golden-window start | stop | status | log | reset
 #
+# Mac programs, run by PureDarwin's userland on this Linux kernel (pdlinux), no machine at all:
+#   golden-window mac setup     fetch PureDarwin's release and build the pdlinux loader
+#   golden-window mac run APP [ARGS...]   start a Mac program: Calculator, "Text Editor", a .app, a Mach-O file
+#   golden-window mac menu      put the Mac programs in the application menu
+#   golden-window mac list | start | stop | status
+#
 # See ../README.md.
 
 set -euo pipefail
@@ -603,7 +609,233 @@ cmd_unmenu() {
     refresh_menu
 }
 
-usage() { sed -n '2,15p' "$GW_SELF" | sed 's/^# \{0,1\}//'; }
+# ---------------------------------------------------------------------------------------------
+# Mac programs: PureDarwin (Apple's open-source Darwin with its own Cocoa frameworks) on the
+# Linux kernel through pdlinux, a loader that runs Mach-O programs and stands in for XNU's
+# system calls and Mach IPC. Each window is a window of the Wayland desktop. Nothing from
+# Apple's macOS is used: the system tree is PureDarwin's own release.
+
+PUREDARWIN_RELEASE=2026.12.1
+PUREDARWIN_IMAGE=puredarwin-wayland-2026.12.1.20261218.1115.111aea1-x86_64.img.zst
+PUREDARWIN_SHA256=f5fa46c6b9d020dc620112a17ca6a8884155ef7126f69f01c43343f9d4d598a7
+PUREDARWIN_URL=https://github.com/PureDarwin/PureDarwin/releases/download/v$PUREDARWIN_RELEASE/$PUREDARWIN_IMAGE
+PDLINUX_REPO=https://github.com/PureDarwin/pdlinux.git
+PDLINUX_COMMIT=8528ee0f8241a0758249911396046c7e5c5c60a6
+
+MAC_DIR=$DATA_DIR/mac
+MAC_ROOT=$MAC_DIR/root
+MAC_STATE=$MAC_DIR/state
+PDLINUX_SRC=$MAC_DIR/pdlinux
+PDLINUX_BIN=$PDLINUX_SRC/pdlinux
+MAC_RUN=$RUN_DIR/mac
+MAC_MENU_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/menus/applications-merged/golden-window-mac.menu
+MAC_DIRECTORY_FILE=${XDG_DATA_HOME:-$HOME/.local/share}/desktop-directories/golden-window-mac.directory
+
+# An unsigned little-endian number of $3 bytes at byte $2 of file $1
+le_num() { od -An -t "u$3" -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+
+# The byte offset of the GPT partition named $2 in the disk image $1, from the partition table
+gpt_offset() {
+    local img=$1 want=$2 lba count size i base first name
+    [ "$(dd if="$img" bs=8 skip=64 count=1 2>/dev/null)" = "EFI PART" ] || return 1
+    lba=$(le_num "$img" 584 8)
+    count=$(le_num "$img" 592 4)
+    size=$(le_num "$img" 596 4)
+    for ((i = 0; i < count; i++)); do
+        base=$((lba * 512 + i * size))
+        first=$(le_num "$img" $((base + 32)) 8)
+        [ "$first" != 0 ] || continue
+        name=$(dd if="$img" bs=1 skip=$((base + 56)) count=72 2>/dev/null | tr -d '\0')
+        [ "$name" = "$want" ] && { echo $((first * 512)); return 0; }
+    done
+    return 1
+}
+
+# The value of KEY in an XML Info.plist; empty for a binary one
+plist_value() {
+    sed -n "/<key>$2<\/key>/{n;s:.*<string>\(.*\)</string>.*:\1:p;q}" "$1" 2>/dev/null
+}
+
+mac_setup() {
+    local zst img offset
+    if have pacman; then
+        say "installing packages with pacman (sudo)"
+        sudo pacman -S --needed git gcc curl zstd e2fsprogs
+    fi
+    for t in git gcc curl zstd debugfs od; do have "$t" || die "missing $t"; done
+    mkdir -p "$MAC_DIR" "$MAC_STATE" "$LOG_DIR"
+    if [ ! -x "$PDLINUX_BIN" ] || [ "$(git -C "$PDLINUX_SRC" rev-parse HEAD 2>/dev/null)" != "$PDLINUX_COMMIT" ]; then
+        say "building the pdlinux loader"
+        rm -rf "$PDLINUX_SRC"
+        git init -q "$PDLINUX_SRC"
+        git -C "$PDLINUX_SRC" fetch -q --depth 1 "$PDLINUX_REPO" "$PDLINUX_COMMIT" \
+            && git -C "$PDLINUX_SRC" checkout -q FETCH_HEAD || die "could not fetch pdlinux"
+        (cd "$PDLINUX_SRC/src" && gcc -O2 -pthread -o ../pdlinux ./*.c) >"$LOG_DIR/mac-build.log" 2>&1 \
+            || die "the pdlinux build failed; see $LOG_DIR/mac-build.log"
+    fi
+    if [ "$(cat "$MAC_DIR/release" 2>/dev/null)" != "$PUREDARWIN_IMAGE" ] || [ ! -x "$MAC_ROOT/sbin/launchd" ]; then
+        zst=$MAC_DIR/$PUREDARWIN_IMAGE
+        img=${zst%.zst}
+        say "downloading PureDarwin $PUREDARWIN_RELEASE (660 MB)"
+        curl -fL --retry 4 -o "$zst.part" "$PUREDARWIN_URL" || die "the download failed"
+        echo "$PUREDARWIN_SHA256  $zst.part" | sha256sum -c --quiet - || { rm -f "$zst.part"; die "the download does not match its checksum"; }
+        mv "$zst.part" "$zst"
+        say "unpacking it (needs 10 GB free while it runs, 3.6 GB after)"
+        zstd -dqf "$zst" -o "$img" && rm -f "$zst" || die "could not unpack $zst"
+        offset=$(gpt_offset "$img" "Darwin ext4 Root") || { rm -f "$img"; die "no Darwin root partition in the image"; }
+        rm -rf "$MAC_ROOT.new"
+        mkdir -p "$MAC_ROOT.new"
+        debugfs -R "rdump / $MAC_ROOT.new" "$img?offset=$offset" >"$LOG_DIR/mac-unpack.log" 2>&1
+        rm -f "$img"
+        [ -x "$MAC_ROOT.new/sbin/launchd" ] || die "unpacking failed; see $LOG_DIR/mac-unpack.log"
+        rm -rf "$MAC_ROOT"
+        mv "$MAC_ROOT.new" "$MAC_ROOT"
+        echo "$PUREDARWIN_IMAGE" >"$MAC_DIR/release"
+    fi
+    say "PureDarwin $PUREDARWIN_RELEASE is ready; next: golden-window mac menu"
+}
+
+mac_check() {
+    [ -x "$PDLINUX_BIN" ] && [ -x "$MAC_ROOT/sbin/launchd" ] || die "not set up: run 'golden-window mac setup'"
+    [ -n "${WAYLAND_DISPLAY:-}" ] || die "Mac programs need a Wayland session (Plasma's default); this one has none"
+    # pdlinux shows the guest its own /tmp: a run directory there is out of the programs' reach
+    case $MAC_RUN in /tmp|/tmp/*) die "XDG_RUNTIME_DIR is under /tmp; Mac programs need it elsewhere (normally /run/user/$(id -u))" ;; esac
+}
+
+# desktop.sh is pdlinux's own launcher: launchd as the guest's pid 1, then each program on the
+# desktop's compositor ("wayland-rootless": no PureDarwin menu bar or Dock, menus in the window)
+mac_desktop() {
+    PD_RUN=$MAC_RUN PDLINUX=$PDLINUX_BIN PD_ROOT=$MAC_ROOT \
+        PDLINUX_DISPLAY=wayland-rootless bash "$PDLINUX_SRC/src/desktop.sh" "$@"
+}
+
+# PureDarwin is up while its launchd runs: "pdlinux --pid1 ROOT/sbin/launchd", one of ours
+mac_running() {
+    local re
+    re=$(printf '%s' "$MAC_ROOT/sbin/launchd" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+    pgrep -u "$(id -u)" -f -- "--pid1 $re( |\$)" >/dev/null
+}
+
+mac_start_locked() {
+    mac_running && return 0
+    say "starting PureDarwin"
+    mkdir -p "$MAC_RUN" "$MAC_STATE" "$LOG_DIR"
+    # What the programs write (preferences, /var, /Users) goes to the run directory's
+    # pdlinux-state, where desktop.sh also puts launchd's settings: kept across sign-ins here
+    [ -L "$MAC_RUN/pdlinux-state" ] || { rm -rf "$MAC_RUN/pdlinux-state"; ln -s "$MAC_STATE" "$MAC_RUN/pdlinux-state"; }
+    without_lock mac_desktop start "$MAC_ROOT" >"$LOG_DIR/mac-start.log" 2>&1 || die "PureDarwin did not start; see $MAC_RUN/launchd.log"
+    mac_running || die "PureDarwin did not start; see $MAC_RUN/launchd.log"
+}
+
+# The Mach-O program for APP: a .app bundle, a program file, or the name of an app in
+# PureDarwin's Applications, its Utilities, or ~/Applications
+mac_resolve() {
+    local app=$1 dir exe
+    if [ ! -e "$app" ]; then
+        for dir in "$MAC_ROOT/Applications" "$MAC_ROOT/Applications/Utilities" "$HOME/Applications"; do
+            [ -d "$dir/${app%.app}.app" ] && { app=$dir/${app%.app}.app; break; }
+        done
+    fi
+    [ -e "$app" ] || return 1
+    app=$(readlink -f "$app")
+    if [ -d "$app" ]; then
+        exe=$(plist_value "$app/Contents/Info.plist" CFBundleExecutable)
+        [ -n "$exe" ] || exe=$(basename "$app" .app)
+        app=$app/Contents/MacOS/$exe
+    fi
+    [ -f "$app" ] || return 1
+    printf '%s\n' "$app"
+}
+
+mac_run() {
+    local exe
+    [ $# -gt 0 ] || die "usage: golden-window mac run APP [ARGS...]"
+    mac_check
+    exe=$(mac_resolve "$1") || die "no Mac program called $1 (see: golden-window mac list)"
+    shift
+    with_lock mac_start_locked
+    mac_desktop run "$exe" "$@"
+}
+
+mac_apps() {
+    local dir app
+    for dir in "$MAC_ROOT/Applications" "$MAC_ROOT/Applications/Utilities" "$HOME/Applications"; do
+        for app in "$dir"/*.app; do
+            case $(basename "$app") in .*) continue ;; esac
+            printf '%s\n' "$app"
+        done
+    done
+}
+
+mac_menu() {
+    local app name id icon wmclass count=0
+    [ -x "$MAC_ROOT/sbin/launchd" ] || die "not set up: run 'golden-window mac setup'"
+    mkdir -p "$APPS_DIR" "$(dirname "$MAC_MENU_FILE")" "$(dirname "$MAC_DIRECTORY_FILE")"
+    for app in "$APPS_DIR"/golden-window-mac-*.desktop; do rm -f "$app"; done
+    cat >"$MAC_DIRECTORY_FILE" <<'EOF'
+[Desktop Entry]
+Type=Directory
+Name=Mac programs
+Comment=Run by PureDarwin
+Icon=golden-window
+EOF
+    cat >"$MAC_MENU_FILE" <<'EOF'
+<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/menu-1.0.dtd">
+<Menu>
+  <Name>Applications</Name>
+  <Menu>
+    <Name>Mac programs</Name>
+    <Directory>golden-window-mac.directory</Directory>
+    <Include><Category>X-GoldenWindowMac</Category></Include>
+  </Menu>
+</Menu>
+EOF
+    while IFS= read -r app; do
+        name=$(plist_value "$app/Contents/Info.plist" CFBundleName)
+        [ -n "$name" ] || name=$(basename "$app" .app)
+        id=mac-$(slug "$(basename "$app" .app)")
+        icon=$(plist_value "$app/Contents/Info.plist" CFBundleIconFile)
+        if [ -n "$icon" ] && [ -f "$app/Contents/Resources/$icon" ] && [ "${icon##*.}" = png ]; then
+            icon=$app/Contents/Resources/$icon
+        else
+            icon=golden-window
+        fi
+        # the window's Wayland app_id is the bundle identifier, which ties it to this entry
+        wmclass=$(plist_value "$app/Contents/Info.plist" CFBundleIdentifier)
+        cat >"$APPS_DIR/golden-window-$id.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=Mac program, run by PureDarwin
+Exec="$GW_SELF" mac run "$app"
+Icon=$icon
+Terminal=false
+Categories=X-GoldenWindowMac;
+StartupWMClass=${wmclass:-$name}
+EOF
+        count=$((count + 1))
+    done < <(mac_apps)
+    refresh_menu
+    say "added $count Mac programs to the application menu, under Mac programs"
+}
+
+mac_main() {
+    local command=${1:-help}
+    [ $# -gt 0 ] && shift
+    case "$command" in
+        setup) mac_setup ;;
+        run) mac_run "$@" ;;
+        menu) mac_menu ;;
+        list) mac_apps | sed 's:.*/::; s:\.app$::' ;;
+        start) mac_check; with_lock mac_start_locked; say "PureDarwin is up" ;;
+        stop) if mac_running; then mac_desktop stop; say "PureDarwin stopped"; else say "not running"; fi ;;
+        status) if mac_running; then echo "running"; else echo "stopped"; fi ;;
+        unmenu) rm -f "$APPS_DIR"/golden-window-mac-*.desktop "$MAC_MENU_FILE" "$MAC_DIRECTORY_FILE"; refresh_menu ;;
+        *) usage; exit 2 ;;
+    esac
+}
+
+usage() { sed -n '2,21p' "$GW_SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
     local command=${1:-help}
@@ -623,6 +855,7 @@ main() {
         unmenu) cmd_unmenu ;;
         log) cmd_log "$@" ;;
         reset) cmd_reset ;;
+        mac) mac_main "$@" ;;
         version|--version) echo "golden-window $GW_VERSION (LiberNT ${LIBERNT_COMMIT:0:12})" ;;
         help|-h|--help) usage ;;
         *) usage; exit 2 ;;

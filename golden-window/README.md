@@ -8,6 +8,14 @@ golden-window run notepad
 
 Notepad opens as an ordinary window on your Linux desktop. It is running inside LiberNT, in a QEMU/KVM machine you never see.
 
+Mac programs work the same way, with no machine at all:
+
+```
+golden-window mac run Calculator
+```
+
+PureDarwin's Calculator opens as an ordinary window. PureDarwin is Apple's open-source Darwin with its own Cocoa frameworks, and here it runs on the Linux kernel itself. See [Mac programs](#mac-programs).
+
 ## How it works
 
 ```
@@ -55,6 +63,20 @@ Optional: `ln -s "$PWD/bin/golden-window" ~/.local/bin/`.
 
 Settings live in `~/.config/golden-window/config`: memory, processors, port, network card, firmware, and extra FreeRDP options.
 
+## Mac programs
+
+```
+golden-window mac setup              # pdlinux and PureDarwin 2026.12.1 (a 660 MB download, 3.6 GB on disk)
+golden-window mac menu               # Calculator, Text Editor, Terminal, ... under Mac programs
+golden-window mac run "Text Editor"
+```
+
+- **What runs them.** [PureDarwin](https://github.com/PureDarwin/PureDarwin) is Apple's open-source Darwin with its own AppKit, Foundation and Wayland desktop. [pdlinux](https://github.com/PureDarwin/pdlinux) loads Mach-O programs on the Linux kernel. It turns Darwin system calls into Linux ones, and its own broker, machd, carries Mach messages. PureDarwin's launchd runs as the first process of the Mac side, and each Mac window is a window of your Wayland desktop. Nothing from Apple's macOS is used.
+- **What `mac setup` does.** It builds the pdlinux loader from source at a pinned commit (`gcc`, seconds). It downloads PureDarwin's release image from GitHub and checks it against its SHA-256. It then copies the system out of the image's ext4 partition with `debugfs`, so it needs neither root nor a mount. In testing, the whole step took 22 seconds.
+- **Commands.** `mac run APP [ARGS]` takes an app's name, a `.app` bundle or a Mach-O file. Names are looked up in PureDarwin's Applications and Utilities and in `~/Applications`. `mac list` names the apps, `mac menu` / `mac unmenu` add or remove them in the application menu, and `mac start` / `mac stop` / `mac status` control the Mac side.
+- **Where things live.** The system is in `~/.local/share/golden-window/mac/root`. What the programs write (preferences, `/var`, `/Users`) goes to `~/.local/share/golden-window/mac/state` and is kept. Your Linux files appear to Mac programs under `/Volumes/Linux`.
+- **Limits.** It needs a Wayland session, which is Plasma's default; PureDarwin's release has no X11 libraries. Menus are drawn inside each window, not in a menu bar. PureDarwin says most graphical macOS applications do not run yet, though the stock macOS Firefox does. golden-window has tested only PureDarwin's own apps.
+
 ## What is in this folder
 
 - `bin/golden-window`: the host tool (bash).
@@ -64,6 +86,7 @@ Settings live in `~/.config/golden-window/config`: memory, processors, port, net
   - `0003`: a LiberNT kernel fix. Plug and Play never installed the driver of a device made with `SwDeviceCreate`, so the RDP server's remote display never started.
   - `0004`: reconnecting. The service keeps the session's remote display between connections, and a client that connects again gets the desktop back from LiberNT's "disconnected display".
 - `share/golden-window.svg`: the menu icon.
+- `tests/host-protocol.sh`: 43 checks of the host tool against a fake guest, a hand-made GPT disk and a fake PureDarwin tree.
 - `MACBOOK.md`: installing Arch next to macOS on a T2 MacBook (the 2019 16-inch MacBook Pro), ready for golden-window.
 
 ## Limits today

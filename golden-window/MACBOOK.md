@@ -81,4 +81,4 @@ claude remote-control   # leave this running
 
 If the installer refuses (Anthropic's docs do not list Arch), use `npm install -g @anthropic-ai/claude-code@latest` instead (Node.js 18 or later; not with sudo).
 
-From then on Claude can work on this machine from your phone or claude.ai/code: clone golden-window, run `setup`, `build`, `init` and `menu`, and open Notepad.
+From then on Claude can work on this machine from your phone or claude.ai/code: clone golden-window, run `setup`, `build`, `init` and `menu`, and open Notepad. For Mac programs: `mac setup`, `mac menu`, and open Calculator.
